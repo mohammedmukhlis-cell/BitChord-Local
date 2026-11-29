@@ -115,9 +115,8 @@ android {
         abi {
             isEnable = true
             reset()
-            // Primary target: arm64-v8a (~65 MB) for modern 64-bit devices.
-            // Universal (~157 MB) retained so other users can install too.
-            include("arm64-v8a")
+            // All architectures: arm64-v8a, armeabi-v7a, x86_64, and Universal APK
+            include("armeabi-v7a", "arm64-v8a", "x86_64")
             isUniversalApk = true
         }
     }

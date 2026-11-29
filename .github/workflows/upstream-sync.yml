@@ -189,10 +189,10 @@ jobs:
 
           chmod +x gradlew
 
-      - name: Build Signed Prod Release APK
+      - name: Build Signed Prod Release APKs for All Platforms
         if: steps.fetch-upstream.outputs.should_build == 'true'
         run: |
-          ./gradlew :app:assembleProdRelease \
+          ./gradlew assembleProdRelease \
             --no-daemon \
             --parallel \
             --build-cache \
@@ -202,24 +202,45 @@ jobs:
             -x lint \
             -x lintVitalProdRelease
 
-      - name: Collect and Rename APKs
+      - name: Collect and Rename All APKs
         if: steps.fetch-upstream.outputs.should_build == 'true'
         id: collect-apks
         run: |
           TARGET_TAG="${{ steps.fetch-upstream.outputs.target_ref }}"
           if [ -z "$TARGET_TAG" ]; then
-            TARGET_TAG="v1.10.1-local"
+            TARGET_TAG="v1.10.1"
           fi
           mkdir -p dist
 
+          # 1. Phone APKs across all architectures
           ARM64_APK=$(find app/build/outputs/apk/prod/release/ -name "*arm64-v8a*.apk" | head -n 1)
-          UNIVERSAL_APK=$(find app/build/outputs/apk/prod/release/ -name "*universal*.apk" -o -name "*release.apk" | grep -v "arm64" | head -n 1)
+          ARMV7_APK=$(find app/build/outputs/apk/prod/release/ -name "*armeabi-v7a*.apk" | head -n 1)
+          X86_64_APK=$(find app/build/outputs/apk/prod/release/ -name "*x86_64*.apk" | head -n 1)
+          UNIVERSAL_APK=$(find app/build/outputs/apk/prod/release/ -name "*universal*.apk" -o -name "*release.apk" | grep -v "arm" | grep -v "x86" | head -n 1)
 
           if [ -f "$ARM64_APK" ]; then
             cp "$ARM64_APK" "dist/BitChord-Local-${TARGET_TAG}_arm64-v8a.apk"
           fi
+          if [ -f "$ARMV7_APK" ]; then
+            cp "$ARMV7_APK" "dist/BitChord-Local-${TARGET_TAG}_armeabi-v7a.apk"
+          fi
+          if [ -f "$X86_64_APK" ]; then
+            cp "$X86_64_APK" "dist/BitChord-Local-${TARGET_TAG}_x86_64.apk"
+          fi
           if [ -f "$UNIVERSAL_APK" ]; then
             cp "$UNIVERSAL_APK" "dist/BitChord-Local-${TARGET_TAG}_universal.apk"
+          fi
+
+          # 2. Wear OS APK (Smartwatches)
+          WEAR_APK=$(find wearos/build/outputs/apk/prod/release/ -name "*.apk" | head -n 1)
+          if [ -f "$WEAR_APK" ]; then
+            cp "$WEAR_APK" "dist/BitChord-Local-${TARGET_TAG}_wearos.apk"
+          fi
+
+          # 3. Android TV APK
+          TV_APK=$(find tv/build/outputs/apk/prod/release/ -name "*.apk" | head -n 1)
+          if [ -f "$TV_APK" ]; then
+            cp "$TV_APK" "dist/BitChord-Local-${TARGET_TAG}_android-tv.apk"
           fi
 
           ls -lh dist/
