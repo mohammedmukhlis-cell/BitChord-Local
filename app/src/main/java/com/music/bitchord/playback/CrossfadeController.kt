@@ -1455,17 +1455,36 @@ class CrossfadeController(
     }
 
     /**
-     * The runtime the queue row carried, in milliseconds, or 0 when the item
-     * doesn't state one — a local file, or a track queued without a duration.
-     *
-     * Deliberately forgiving: [Uri.getQueryParameter] throws on an opaque URI,
-     * and a missing or unparsable value is simply an absent duration rather than
-     * anything worth failing a tick over.
+     * The runtime of the track in milliseconds, or 0 when absent.
+     * Tiered resolution:
+     * 1. Query parameter "d" on YouTube streams
+     * 2. Numeric Long extra "bitchord.durationMs" on local/offline tracks
+     * 3. Formatted string extra "bitchord.durationText" parsed via TrackMatcher
+     * 4. Pre-calculated analysis duration from disk cache
      */
     private fun queuedDurationMs(item: MediaItem): Long {
-        val uri = item.localConfiguration?.uri ?: return 0L
-        val seconds = runCatching { uri.getQueryParameter("d") }.getOrNull()?.toLongOrNull() ?: return 0L
-        return if (seconds > 0) seconds * 1000L else 0L
+        val uri = item.localConfiguration?.uri
+        if (uri != null) {
+            val seconds = runCatching { uri.getQueryParameter("d") }.getOrNull()?.toLongOrNull()
+            if (seconds != null && seconds > 0) return seconds * 1000L
+        }
+
+        val durationMs = item.mediaMetadata.extras?.getLong("bitchord.durationMs") ?: 0L
+        if (durationMs > 0L) return durationMs
+
+        val durationText = item.mediaMetadata.extras?.getString("bitchord.durationText")
+            ?: item.mediaMetadata.extras?.getString("bitchord.duration")
+        if (durationText != null) {
+            val textSec = com.music.bitchord.data.sources.TrackMatcher.secondsOf(durationText)
+            if (textSec != null && textSec > 0) return textSec * 1000L
+        }
+
+        val analyzedSec = analysisFor(item).duration
+        if (analyzedSec > 0.0 && analyzedSec.isFinite()) {
+            return (analyzedSec * 1000.0).toLong()
+        }
+
+        return 0L
     }
 
     /** BitChord doesn't carry album metadata on [MediaMetadata] yet, so [TransitionTrackInfo.album] stays blank. */

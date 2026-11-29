@@ -2174,7 +2174,11 @@ class PlaybackService : MediaLibraryService() {
             analysisFor = { item -> trackAnalyzer.analysisFor(item.mediaId) },
             requestAnalysis = { item, durationMs ->
                 item.localConfiguration?.uri?.let { uri ->
-                    trackAnalyzer.request(item.mediaId, uri, durationMs / 1000.0)
+                    val resolvedMs = durationMs.takeIf { it > 0L }
+                        ?: item.mediaMetadata.extras?.getLong("bitchord.durationMs")?.takeIf { it > 0L }
+                        ?: item.mediaMetadata.extras?.getString("bitchord.durationText")?.let { com.music.bitchord.data.sources.TrackMatcher.secondsOf(it)?.toLong()?.times(1000L) }
+                        ?: 0L
+                    trackAnalyzer.request(item.mediaId, uri, resolvedMs / 1000.0)
                 }
             },
             // "Incoming" and "outgoing" here are session roles, not players:

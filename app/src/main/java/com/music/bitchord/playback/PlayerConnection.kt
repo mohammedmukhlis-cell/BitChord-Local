@@ -690,6 +690,7 @@ internal const val EXTRA_LOCAL_PATH = "bitchord.localPath"
  * to the live queue and matching code.
  */
 private const val EXTRA_DURATION = "bitchord.durationText"
+private const val EXTRA_DURATION_MS = "bitchord.durationMs"
 private const val EXTRA_EXPLICIT = "bitchord.explicit"
 
 /**
@@ -895,6 +896,7 @@ fun Song.toMediaItem(): MediaItem {
                             EXTRA_LOCAL_URI to offlineUri,
                             EXTRA_LOCAL_PATH to localPath,
                             EXTRA_DURATION to durationText,
+                            EXTRA_DURATION_MS to (TrackMatcher.secondsOf(durationText)?.toLong()?.times(1000L) ?: 0L),
                             EXTRA_ARTIST_ID to artistId,
                             EXTRA_ALBUM_ID to albumId,
                             EXTRA_SET_VIDEO_ID to setVideoId,
