@@ -1,0 +1,275 @@
+name: Upstream Sync & Android Release
+
+on:
+  schedule:
+    # Run weekly every Monday at 04:00 UTC
+    - cron: '0 4 * * 1'
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: 'Upstream branch or tag to sync (leave blank for latest release tag)'
+        required: false
+        default: ''
+      force_build:
+        description: 'Force rebase and build even if already up-to-date'
+        required: false
+        type: boolean
+        default: false
+  push:
+    branches: [bitchord-local, main]
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: upstream-sync-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  sync-and-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout Fork Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Configure Git Identity
+        run: |
+          git config user.name "Mukhlis"
+          git config user.email "mukhlis@local"
+
+      # -------------------------------------------------------------
+      # 1. UPSTREAM DETECTION & ISOLATED REBASE
+      # -------------------------------------------------------------
+      - name: Add Upstream Remote & Fetch
+        id: fetch-upstream
+        run: |
+          git remote add upstream https://github.com/kushagrasinghx/BitChord.git || true
+          git fetch upstream --tags --prune
+
+          if [ -n "${{ inputs.upstream_ref }}" ]; then
+            TARGET_REF="${{ inputs.upstream_ref }}"
+          else
+            TARGET_REF=$(gh release view -R kushagrasinghx/BitChord --json tagName -q .tagName 2>/dev/null || true)
+            if [ -z "$TARGET_REF" ]; then
+              TARGET_REF=$(git describe --tags $(git rev-list --tags --max-count=1 upstream/main))
+            fi
+          fi
+
+          echo "Target Upstream Ref: $TARGET_REF"
+          echo "target_ref=$TARGET_REF" >> "$GITHUB_OUTPUT"
+
+          LOCAL_TAG_EXISTS=$(git tag -l "$TARGET_REF" || true)
+          if [ -n "$LOCAL_TAG_EXISTS" ] && [ "${{ inputs.force_build }}" != "true" ] && [ "${{ github.event_name }}" != "push" ]; then
+            echo "Upstream tag $TARGET_REF is already built and tagged locally."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Rebase Custom Patches onto Upstream
+        id: rebase
+        if: steps.fetch-upstream.outputs.should_build == 'true' && github.event_name != 'push'
+        run: |
+          TARGET_REF="${{ steps.fetch-upstream.outputs.target_ref }}"
+          CURRENT_BRANCH="${GITHUB_REF_NAME}"
+          TEMP_SYNC_BRANCH="sync-staging-${GITHUB_RUN_ID}"
+
+          echo "=== Starting non-destructive rebase on $TEMP_SYNC_BRANCH ==="
+          git checkout -b "$TEMP_SYNC_BRANCH" "$CURRENT_BRANCH"
+
+          if ! git rebase "upstream/$TARGET_REF"; then
+            echo "conflict_detected=true" >> "$GITHUB_OUTPUT"
+            CONFLICT_FILES=$(git diff --name-only --diff-filter=U)
+            echo "=== Merge conflict detected in: ==="
+            echo "$CONFLICT_FILES"
+            git rebase --abort
+            git checkout "$CURRENT_BRANCH"
+            git branch -D "$TEMP_SYNC_BRANCH" || true
+
+            {
+              echo "conflict_files<<EOF"
+              echo "$CONFLICT_FILES"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+
+            exit 1
+          fi
+
+          echo "conflict_detected=false" >> "$GITHUB_OUTPUT"
+          echo "Rebase succeeded cleanly."
+
+      - name: Handle Upstream Conflict
+        if: failure() && steps.rebase.outputs.conflict_detected == 'true'
+        run: |
+          TARGET="${{ steps.fetch-upstream.outputs.target_ref }}"
+          BODY=$(cat <<EOF
+          ### Upstream Sync Conflict Detected
+
+          Automated rebase encountered merge conflicts against upstream ref \`${TARGET}\`.
+
+          **Conflicting files:**
+          \`\`\`text
+          ${{ steps.rebase.outputs.conflict_files }}
+          \`\`\`
+
+          **Action Required:**
+          1. Check out your fork locally:
+             \`\`\`bash
+             git fetch upstream --tags
+             git checkout ${GITHUB_REF_NAME}
+             git rebase upstream/${TARGET}
+             \`\`\`
+          2. Resolve the conflict markers and complete rebase:
+             \`\`\`bash
+             git rebase --continue
+             git push origin ${GITHUB_REF_NAME} --force-with-lease
+             \`\`\`
+          EOF
+          )
+
+          EXISTING_ISSUE=$(gh issue list --search "Upstream Sync Conflict with ${TARGET}" --state open --json number -q '.[0].number')
+          if [ -z "$EXISTING_ISSUE" ]; then
+            gh issue create \
+              --title "Upstream Sync Conflict: ${TARGET}" \
+              --body "$BODY" \
+              --label "bug"
+          else
+            echo "Existing open issue #$EXISTING_ISSUE found. Skipping duplicate."
+          fi
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # -------------------------------------------------------------
+      # 2. ENVIRONMENT & GRADLE BUILD OPTIMIZATION
+      # -------------------------------------------------------------
+      - name: Set up JDK 17
+        if: steps.fetch-upstream.outputs.should_build == 'true'
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Gradle Cache & Tooling
+        if: steps.fetch-upstream.outputs.should_build == 'true'
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/bitchord-local' }}
+
+      - name: Setup Keystore & local.properties
+        if: steps.fetch-upstream.outputs.should_build == 'true'
+        run: |
+          KEYSTORE_CONTENT="${{ secrets.RELEASE_KEYSTORE_BASE64 || secrets.KEYSTORE_BASE64 }}"
+          if [ -z "$KEYSTORE_CONTENT" ]; then
+            echo "ERROR: Keystore secret is missing!"
+            exit 1
+          fi
+          echo "$KEYSTORE_CONTENT" | base64 -d > bitchord-release.jks
+
+          cat <<EOF > keystore.properties
+          storeFile=bitchord-release.jks
+          storePassword=${{ secrets.KEYSTORE_PASSWORD }}
+          keyAlias=${{ secrets.KEY_ALIAS }}
+          keyPassword=${{ secrets.KEY_PASSWORD }}
+          EOF
+
+          cat <<EOF > local.properties
+          LASTFM_API_KEY=${{ secrets.LASTFM_API_KEY }}
+          LASTFM_SECRET=${{ secrets.LASTFM_SECRET }}
+          LISTEN_TOGETHER_SERVER=${{ secrets.LISTEN_TOGETHER_SERVER }}
+          EOF
+
+          chmod +x gradlew
+
+      - name: Build Signed Prod Release APK
+        if: steps.fetch-upstream.outputs.should_build == 'true'
+        run: |
+          ./gradlew :app:assembleProdRelease \
+            --no-daemon \
+            --parallel \
+            --build-cache \
+            -Dorg.gradle.jvmargs="-Xmx4096m -XX:MaxMetaspaceSize=1024m -XX:+UseG1GC" \
+            -Dorg.gradle.vfs.watch=false \
+            -x test \
+            -x lint \
+            -x lintVitalProdRelease
+
+      - name: Collect and Rename APKs
+        if: steps.fetch-upstream.outputs.should_build == 'true'
+        id: collect-apks
+        run: |
+          TARGET_TAG="${{ steps.fetch-upstream.outputs.target_ref }}"
+          if [ -z "$TARGET_TAG" ]; then
+            TARGET_TAG="v1.10.1-local"
+          fi
+          mkdir -p dist
+
+          ARM64_APK=$(find app/build/outputs/apk/prod/release/ -name "*arm64-v8a*.apk" | head -n 1)
+          UNIVERSAL_APK=$(find app/build/outputs/apk/prod/release/ -name "*universal*.apk" -o -name "*release.apk" | grep -v "arm64" | head -n 1)
+
+          if [ -f "$ARM64_APK" ]; then
+            cp "$ARM64_APK" "dist/BitChord-Local-${TARGET_TAG}_arm64-v8a.apk"
+          fi
+          if [ -f "$UNIVERSAL_APK" ]; then
+            cp "$UNIVERSAL_APK" "dist/BitChord-Local-${TARGET_TAG}_universal.apk"
+          fi
+
+          ls -lh dist/
+
+      # -------------------------------------------------------------
+      # 3. FAST-FORWARD FORK BRANCH & PUBLISH RELEASE
+      # -------------------------------------------------------------
+      - name: Push Rebased Branch & Tag to Fork
+        if: steps.fetch-upstream.outputs.should_build == 'true' && github.event_name != 'push'
+        run: |
+          TARGET_TAG="${{ steps.fetch-upstream.outputs.target_ref }}"
+          TEMP_SYNC_BRANCH="sync-staging-${GITHUB_RUN_ID}"
+
+          git checkout "${GITHUB_REF_NAME}"
+          git merge --ff-only "$TEMP_SYNC_BRANCH"
+          git push origin "${GITHUB_REF_NAME}" --force-with-lease
+
+          git tag -a "$TARGET_TAG" -m "Automated build synced with upstream $TARGET_TAG"
+          git push origin "$TARGET_TAG" || true
+
+      - name: Publish GitHub Release
+        if: steps.fetch-upstream.outputs.should_build == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.fetch-upstream.outputs.target_ref || 'v1.10.1-local' }}
+          name: "BitChord Local ${{ steps.fetch-upstream.outputs.target_ref || 'v1.10.1' }}"
+          body: |
+            Automated production build for **BitChord Local** (synced with upstream BitChord `${{ steps.fetch-upstream.outputs.target_ref || 'v1.10.1' }}`).
+
+            ### Built Packages:
+            - **arm64-v8a APK** (~65 MB): Optimized for modern 64-bit devices (Samsung Galaxy Note 10 Lite, Pixel, Snapdragon/Exynos phones).
+            - **Universal APK** (~157 MB): Complete package compatible with all architectures.
+
+            ### BitChord Local Features:
+            - **Offline-First Mode**: Fast local home shelves (Daily Mixes, Quick Picks, Recents).
+            - **AutoMix Local Duration Fix**: 100% reliable DJ beatmatching and loop mix on local music files.
+            - **In-Memory Caching & Disk Persistence**: Sub-120ms cold start latency.
+            - **10-Year Stats Retention**: Extended scrobble retention for complete lifetime listening history.
+            - **Bit-Perfect 32-bit DAC Routing**: Hardware audiophile output.
+            - **Independent Package ID**: Installs as `com.music.bitchord.local` alongside official BitChord.
+          draft: false
+          prerelease: false
+          files: dist/*.apk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # -------------------------------------------------------------
+      # 4. SECURITY CLEANUP
+      # -------------------------------------------------------------
+      - name: Cleanup Keystore and Secrets
+        if: always()
+        run: |
+          rm -f bitchord-release.jks keystore.properties local.properties

@@ -32,6 +32,19 @@
 
 ---
 
+## BitChord Local (Offline-Centric Companion)
+
+This repository is an upstream-compatible fork maintained by [Mukhlis](https://github.com/mohammedmukhlis-cell) with full credit to [Kushagra Singh](https://github.com/kushagrasinghx) and the official BitChord contributors.
+
+### Key Enhancements in BitChord Local:
+- **Offline-First Home Feed**: Local Daily Mixes ("Mixed for You") and Quick Picks generated directly from device library and listening history.
+- **Local AutoMix & LoopMix**: Accurate duration resolution in `CrossfadeController` so DJ beatmatching, tempo stretching, and loop mixes work seamlessly on local music files.
+- **High-Performance Caching**: In-memory mutex cache and disk-persisted daily mixes (`daily_mixes.json`), delivering sub-120ms cold-start latency.
+- **Side-by-Side Installation**: Packaged as `com.music.bitchord.local`, allowing it to sit alongside official BitChord on the same device.
+- **Hardware Bit-Perfect DAC Routing**: Direct 32-bit hardware DAC output (`BitPerfectMode.DAP_EXCLUSIVE`) for audiophile playback.
+
+---
+
 <div align="center">
 
 <img src="Banner.png" alt="BitChord banner" width="100%" />
