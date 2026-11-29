@@ -115,7 +115,9 @@ android {
         abi {
             isEnable = true
             reset()
-            include("armeabi-v7a", "arm64-v8a", "x86_64")
+            // Primary target: arm64-v8a (~65 MB) for modern 64-bit devices.
+            // Universal (~157 MB) retained so other users can install too.
+            include("arm64-v8a")
             isUniversalApk = true
         }
     }
@@ -145,7 +147,9 @@ android {
         }
         create("prod") {
             dimension = "env"
-            // Matches defaultConfig — this is the package already shipped/installed.
+            // BitChord Local installs as a separate app alongside official BitChord.
+            applicationId = "com.music.bitchord.local"
+            resValue("string", "app_name", "BitChord Local")
         }
     }
 

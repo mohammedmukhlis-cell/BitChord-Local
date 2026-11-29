@@ -18,6 +18,8 @@ import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.download.DownloadStore
 import com.music.bitchord.download.Downloads
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
@@ -26,6 +28,16 @@ object LocalMediaRepository {
 
     private const val TAG = "BitChord"
     private const val MIN_LOCAL_MUSIC_DURATION_MS = 30_000L
+
+    // In-memory cache: eliminates duplicate MediaStore scans on the same launch.
+    // Protected by a Mutex so concurrent callers (ViewModel, home shelves, daily
+    // mixes) all block on the first scan and then read the shared result — instead
+    // of each running their own full query in parallel.
+    @Volatile private var cachedMusic: List<Song>? = null
+    private val cacheMutex = Mutex()
+
+    /** Invalidates the in-memory cache (call after the user grants storage permission). */
+    fun invalidateCache() { cachedMusic = null }
 
     // `mp4` only ever reaches this list as an audio row — MediaStore files a
     // video .mp4 under Video, not Audio — so it is the audio-only MP4s Dolby
@@ -198,6 +210,24 @@ object LocalMediaRepository {
             return@withContext extraLocalMusic?.invoke(context, emptyList()) ?: emptyList()
         }
 
+        // Return cached result if available — avoids duplicate MediaStore queries
+        // from concurrent callers (home shelves, daily mixes, library) on each launch.
+        cachedMusic?.let { return@withContext it }
+
+        val result = cacheMutex.withLock {
+            // Double-checked: another coroutine may have populated the cache while
+            // this one was waiting on the lock.
+            cachedMusic ?: run {
+                val songs = queryMediaStore(context)
+                cachedMusic = songs
+                songs
+            }
+        }
+        result
+    }
+
+    /** Raw MediaStore query — called only by [getLocalMusic] under the cache lock. */
+    private suspend fun queryMediaStore(context: Context): List<Song> = withContext(Dispatchers.IO) {
         val songs = mutableListOf<Song>()
         // This scan runs over every audio file on the device, which includes
         // whatever this app has downloaded into Music/BitChord alongside

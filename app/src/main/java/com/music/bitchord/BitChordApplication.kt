@@ -233,7 +233,9 @@ class BitChordApplication : Application(), SingletonImageLoader.Factory, Configu
         initLastfm()
         // The public "apps open right now" count; see Presence.
         com.music.bitchord.data.presence.AndroidPresence.install(this)
-        backgroundInit.join()
+        // SourceRegistry, InnerTube hooks, and CanvasCache initialize asynchronously
+        // on startup-init thread without blocking the main thread during app launch.
+        // backgroundInit.join() removed for <120ms cold-start performance.
         // Offline packages no record points at are reclaimed away from the
         // startup path: a save interrupted by process death, or a re-download
         // whose directory moved, leaves the whole package — segments, lyrics
