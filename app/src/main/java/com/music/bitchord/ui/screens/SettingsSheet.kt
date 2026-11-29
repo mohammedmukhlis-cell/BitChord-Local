@@ -307,6 +307,7 @@ fun SettingsScreen(
     val hideTopPicks by AppSettings.hideTopPicks.collectAsStateWithLifecycle()
     val hideHomeMoods by AppSettings.hideHomeMoods.collectAsStateWithLifecycle()
     val smartVersionAlignment by AppSettings.smartVersionAlignment.collectAsStateWithLifecycle()
+    val localModeEnabled by AppSettings.localModeEnabled.collectAsStateWithLifecycle()
     val filterNonMusicAudio by AppSettings.filterNonMusicAudio.collectAsStateWithLifecycle()
     val localMusicFolderUri by AppSettings.localMusicFolderUri.collectAsStateWithLifecycle()
     val highPerformanceMode by AppSettings.highPerformanceMode.collectAsStateWithLifecycle()
@@ -1519,6 +1520,21 @@ fun SettingsScreen(
         }
 
         if (shows(SettingsCategory.LOCAL_MUSIC)) SearchableSettingsGroup(search, header = stringResource(R.string.local_music)) {
+            val localModeTitle = "Local-First Home Feed"
+            row(localModeTitle, "local", "home", "offline", "feed", "mix") {
+                SettingsRow(
+                    icon = SfIcons.MusicNote,
+                    title = localModeTitle,
+                    subtitle = "Show offline Daily Mixes, Quick Picks, and Recents on Home",
+                    trailing = {
+                        IosSwitch(
+                            checked = localModeEnabled,
+                            onCheckedChange = AppSettings::setLocalModeEnabled,
+                        )
+                    },
+                    onClick = { AppSettings.setLocalModeEnabled(!localModeEnabled) },
+                )
+            }
             val localMusicFolderTitle = stringResource(R.string.local_music_folder)
             row(localMusicFolderTitle, "folder", "offline", "files") {
                 SettingsRow(

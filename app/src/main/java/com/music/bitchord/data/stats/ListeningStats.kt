@@ -961,8 +961,117 @@ object ListeningStats {
     /** How far down the artist chart a page opening will send lookups for. */
     private const val ARTISTS_TO_RESOLVE = 15
 
-    /** Three years, which is longer than "all time" means to most people. */
-    private const val KEEP_MONTHS = 36
+    suspend fun getRecentlyPlayed(limit: Int = 20): List<TrackEntry> = withContext(Dispatchers.IO) {
+        flushAndAwait()
+        val allTracks = HashMap<String, TrackEntry>()
+        val recentMonths = months().takeLast(3)
+        for (m in recentMonths) {
+            read(m.toString())?.tracks?.forEach { t ->
+                allTracks.merge(t.id, t.copy()) { a, b -> a.also { it.absorb(b) } }
+            }
+        }
+        synchronized(lock) {
+            open?.tracks?.values?.forEach { t ->
+                allTracks.merge(t.id, t.copy()) { a, b -> a.also { it.absorb(b) } }
+            }
+        }
+        allTracks.values
+            .filter { it.last > 0L }
+            .sortedByDescending { it.last }
+            .take(limit)
+    }
+
+    suspend fun getAllTimeTopTracks(limit: Int = 30): List<TrackEntry> = withContext(Dispatchers.IO) {
+        flushAndAwait()
+        val allTracks = HashMap<String, TrackEntry>()
+        for (m in months()) {
+            read(m.toString())?.tracks?.forEach { t ->
+                allTracks.merge(t.id, t.copy()) { a, b -> a.also { it.absorb(b) } }
+            }
+        }
+        synchronized(lock) {
+            open?.tracks?.values?.forEach { t ->
+                allTracks.merge(t.id, t.copy()) { a, b -> a.also { it.absorb(b) } }
+            }
+        }
+        allTracks.values
+            .filter { it.plays > 0 || it.ms > 30_000L }
+            .sortedWith(compareByDescending<TrackEntry> { it.plays }.thenByDescending { it.ms })
+            .take(limit)
+    }
+
+    suspend fun getForgottenFavorites(limit: Int = 20, notPlayedDays: Int = 14): List<TrackEntry> = withContext(Dispatchers.IO) {
+        flushAndAwait()
+        val allTracks = HashMap<String, TrackEntry>()
+        for (m in months()) {
+            read(m.toString())?.tracks?.forEach { t ->
+                allTracks.merge(t.id, t.copy()) { a, b -> a.also { it.absorb(b) } }
+            }
+        }
+        synchronized(lock) {
+            open?.tracks?.values?.forEach { t ->
+                allTracks.merge(t.id, t.copy()) { a, b -> a.also { it.absorb(b) } }
+            }
+        }
+        val cutoff = System.currentTimeMillis() - (notPlayedDays * 24L * 3600L * 1000L)
+        allTracks.values
+            .filter { (it.plays >= 2 || it.ms >= 120_000L) && it.last > 0L && it.last < cutoff }
+            .sortedWith(compareByDescending<TrackEntry> { it.plays }.thenByDescending { it.ms })
+            .take(limit)
+    }
+
+    suspend fun getDailyListeningTracks(limit: Int = 20): List<TrackEntry> = withContext(Dispatchers.IO) {
+        flushAndAwait()
+        val allTracks = HashMap<String, TrackEntry>()
+        val currentMonth = YearMonth.now()
+        val monthsToCheck = listOfNotNull(
+            currentMonth.minusMonths(1).toString(),
+            currentMonth.toString(),
+        )
+        for (m in monthsToCheck) {
+            read(m)?.tracks?.forEach { t ->
+                allTracks.merge(t.id, t.copy()) { a, b -> a.also { it.absorb(b) } }
+            }
+        }
+        synchronized(lock) {
+            open?.tracks?.values?.forEach { t ->
+                allTracks.merge(t.id, t.copy()) { a, b -> a.also { it.absorb(b) } }
+            }
+        }
+        val oneDayAgo = System.currentTimeMillis() - 24 * 3600 * 1000L
+        allTracks.values
+            .filter { it.last >= oneDayAgo }
+            .sortedWith(compareByDescending<TrackEntry> { it.plays }.thenByDescending { it.last })
+            .take(limit)
+    }
+
+    suspend fun getWeeklyListeningTracks(limit: Int = 20): List<TrackEntry> = withContext(Dispatchers.IO) {
+        flushAndAwait()
+        val allTracks = HashMap<String, TrackEntry>()
+        val currentMonth = YearMonth.now()
+        val monthsToCheck = listOfNotNull(
+            currentMonth.minusMonths(1).toString(),
+            currentMonth.toString(),
+        )
+        for (m in monthsToCheck) {
+            read(m)?.tracks?.forEach { t ->
+                allTracks.merge(t.id, t.copy()) { a, b -> a.also { it.absorb(b) } }
+            }
+        }
+        synchronized(lock) {
+            open?.tracks?.values?.forEach { t ->
+                allTracks.merge(t.id, t.copy()) { a, b -> a.also { it.absorb(b) } }
+            }
+        }
+        val sevenDaysAgo = System.currentTimeMillis() - 7 * 24 * 3600 * 1000L
+        allTracks.values
+            .filter { it.last >= sevenDaysAgo }
+            .sortedWith(compareByDescending<TrackEntry> { it.plays }.thenByDescending { it.ms })
+            .take(limit)
+    }
+
+    /** Extended 10-year retention window for lifetime listening history. */
+    private const val KEEP_MONTHS = 120
 
     /**
      * Per-month caps. Generous enough that nobody reaches them by listening,

@@ -1028,11 +1028,13 @@ private fun BitChordApp(
     val likeStatusOf: (Song) -> LikeStatus = { song ->
         val uri = song.localUri
         when {
-            uri != null -> if (uri in offlineLiked) LikeStatus.LIKE else LikeStatus.INDIFFERENT
+            uri != null -> if (uri in offlineLiked || com.music.bitchord.data.LocalFavoritesStore.isLiked(song.videoId)) LikeStatus.LIKE else LikeStatus.INDIFFERENT
+            com.music.bitchord.data.LocalFavoritesStore.isLiked(song.videoId) -> LikeStatus.LIKE
             else -> likeStatuses[song.videoId] ?: LikeStatus.INDIFFERENT
         }
     }
     val toggleLikeOf: (Song) -> Unit = { song ->
+        com.music.bitchord.data.LocalFavoritesStore.toggleLike(song.videoId)
         if (song.localUri != null) OfflinePlaylists.toggleLike(song) else viewModel.toggleLike(song.videoId)
     }
     // Which tracks are being held on YouTube's own upload, so the player's menu
@@ -1794,13 +1796,24 @@ private fun BitChordApp(
      */
     val openTopPick: (TopPick, String) -> Unit = { pick, label ->
         val browseId = pick.browseId
-        if (pick.kind == TopPickKind.LATEST_RELEASE && browseId != null) {
+        if (browseId != null && (pick.kind == TopPickKind.LATEST_RELEASE || browseId.startsWith("local:"))) {
             viewModel.openDetail(
                 browseId = browseId,
                 title = pick.title,
-                subtitle = pick.artistName.orEmpty(),
+                subtitle = pick.subtitle.ifBlank { pick.artistName.orEmpty() },
                 thumbnailUrl = pick.images.firstOrNull(),
             )
+        } else if (pick.kind == TopPickKind.MOOD && AppSettings.localModeEnabled.value) {
+            val mood = pick.mood ?: TopPickMood.FEEL_GOOD
+            scope.launch {
+                val allSongs = LocalMediaRepository.getLocalMusic(context)
+                if (allSongs.isNotEmpty()) {
+                    val moodSongs = allSongs.shuffled().take(30)
+                    playFrom(moodSongs, 0, QueueSource(label, PlaybackSourceType.HOME))
+                } else {
+                    Toast.makeText(context, R.string.no_local_audio_found, Toast.LENGTH_SHORT).show()
+                }
+            }
         } else if (controller != null && !refusedByHost()) {
             val request = ++playRequestGeneration
             scope.launch {
@@ -1833,11 +1846,23 @@ private fun BitChordApp(
      * built with.
      */
     val playMood: (TopPickMood, String) -> Unit = { mood, title ->
-        val hints = topPicks?.firstOrNull { it.kind == TopPickKind.MOOD }?.hints
-        openTopPick(
-            if (hints != null) TopPicks.moodStation(mood, hints) else TopPicks.moodStation(mood),
-            title,
-        )
+        if (AppSettings.localModeEnabled.value) {
+            scope.launch {
+                val allSongs = LocalMediaRepository.getLocalMusic(context)
+                if (allSongs.isNotEmpty()) {
+                    val moodSongs = allSongs.shuffled().take(30)
+                    playFrom(moodSongs, 0, QueueSource(title, PlaybackSourceType.HOME))
+                } else {
+                    Toast.makeText(context, R.string.no_local_audio_found, Toast.LENGTH_SHORT).show()
+                }
+            }
+        } else {
+            val hints = topPicks?.firstOrNull { it.kind == TopPickKind.MOOD }?.hints
+            openTopPick(
+                if (hints != null) TopPicks.moodStation(mood, hints) else TopPicks.moodStation(mood),
+                title,
+            )
+        }
     }
     val addToQueue: (Song) -> Unit = { song ->
         scope.launch {
@@ -2156,7 +2181,7 @@ private fun BitChordApp(
      */
     val shelfSong: (ShelfItem) -> Song? = { item ->
         item.videoId?.let { videoId ->
-            Song(
+            viewModel.findLocalSong(videoId) ?: Song(
                 videoId = videoId,
                 title = item.title,
                 artist = InnertubeParser.artistFromSubtitle(item.subtitle),
@@ -3566,16 +3591,47 @@ private fun BitChordApp(
                                 signedIn = signedIn,
                                 onSignIn = { webSession = WebSessionMode.SIGN_IN },
                                 onItemClick = { item, shelfTitle ->
-                                    val song = shelfSong(item)
-                                    // Hoisted because ShelfItem lives in :shared, and
-                                    // Kotlin will not smart-cast a public nullable
-                                    // property declared in another module.
                                     val browseId = item.browseId
+                                    val videoId = item.videoId
+                                    val localShelfSongs = viewModel.getLocalShelfSongs(shelfTitle)
                                     when {
-                                        song != null -> playRadio(
-                                            song,
-                                            QueueSource(shelfTitle, PlaybackSourceType.HOME),
-                                        )
+                                        localShelfSongs != null && videoId != null -> {
+                                            val songIndex = localShelfSongs.indexOfFirst { it.videoId == videoId }
+                                            if (songIndex >= 0) {
+                                                playFrom(
+                                                    localShelfSongs,
+                                                    songIndex,
+                                                    QueueSource(shelfTitle, PlaybackSourceType.HOME),
+                                                )
+                                            } else {
+                                                val found = viewModel.findLocalSong(videoId) ?: shelfSong(item)
+                                                if (found != null) {
+                                                    playFrom(
+                                                        listOf(found),
+                                                        0,
+                                                        QueueSource(shelfTitle, PlaybackSourceType.HOME),
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        videoId != null -> {
+                                            val localSong = viewModel.findLocalSong(videoId)
+                                            if (localSong != null) {
+                                                playFrom(
+                                                    listOf(localSong),
+                                                    0,
+                                                    QueueSource(shelfTitle, PlaybackSourceType.HOME),
+                                                )
+                                            } else {
+                                                val song = shelfSong(item)
+                                                if (song != null) {
+                                                    playRadio(
+                                                        song,
+                                                        QueueSource(shelfTitle, PlaybackSourceType.HOME),
+                                                    )
+                                                }
+                                            }
+                                        }
                                         browseId != null -> viewModel.openDetail(
                                             browseId = browseId,
                                             title = item.title,

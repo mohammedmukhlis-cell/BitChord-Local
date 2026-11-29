@@ -13,12 +13,17 @@ import com.music.bitchord.auth.sessionId
 import com.music.bitchord.auth.adjacentProfile
 import com.music.bitchord.data.AppUpdateChecker
 import com.music.bitchord.data.LocalMediaRepository
+import com.music.bitchord.data.LocalMusicHomeRepository
+import com.music.bitchord.data.LocalDailyMixStore
+import com.music.bitchord.data.LocalFavoritesStore
 import com.music.bitchord.data.LikeState
 import com.music.bitchord.data.YtMusicRepository
 import com.music.bitchord.data.TopPicks
 import com.music.bitchord.data.AppleArtistPhotos
 import com.music.bitchord.data.model.ArtistRef
 import com.music.bitchord.data.model.TopPick
+import com.music.bitchord.data.model.TopPickKind
+import com.music.bitchord.data.model.TopPickMood
 import com.music.bitchord.data.stats.ListeningStats
 import com.music.bitchord.data.stats.ReplayPeriod
 import android.util.Log
@@ -123,6 +128,11 @@ enum class SearchSource { YOUTUBE, LIBRARY, ADDONS }
 class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private val authStore = AuthStore(app)
+    private val localHomeRepo = LocalMusicHomeRepository(app)
+    private val _localShelfSongs = ConcurrentHashMap<String, List<Song>>()
+
+    fun getLocalShelfSongs(shelfTitle: String): List<Song>? = _localShelfSongs[shelfTitle]
+    fun findLocalSong(videoId: String): Song? = _localShelfSongs.values.flatten().firstOrNull { it.videoId == videoId }
 
     // Process-wide, so the playback service offers Like on the same tracks.
     private val _signedIn = SignedIn.state(app)
@@ -1582,10 +1592,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     init {
+        LocalFavoritesStore.init(app)
         startSearchPipeline()
         startSuggestPipeline()
         startTypeaheadMediaPipeline()
         loadHome()
+        viewModelScope.launch {
+            AppSettings.localModeEnabled.drop(1).collect {
+                loadHome()
+            }
+        }
         // Explore waits for its tab (see [onExploreShown]): its category list
         // and the dozen-odd artwork browses after it went out at launch with
         // Home's own requests, to the same host, for a page not yet opened.
@@ -1657,10 +1673,25 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Call when the home tab becomes visible. */
     fun onHomeShown() {
+        if (AppSettings.localModeEnabled.value) {
+            if (!homeStale && _home.value is UiState.Success) return
+            homeStale = false
+            viewModelScope.launch {
+                val feed = localHomeRepo.buildLocalHomeFeed()
+                _localShelfSongs.clear()
+                _localShelfSongs.putAll(feed.shelfSongs)
+                if (feed.shelves.isNotEmpty()) {
+                    _home.value = UiState.Success(feed.shelves)
+                }
+            }
+            return
+        }
         if (!homeStale) return
         homeStale = false
         // A first load already in flight will pick the new play up by itself.
-        if (_home.value is UiState.Success) refreshHomeRecents()
+        if (_home.value is UiState.Success) {
+            refreshHomeRecents()
+        }
     }
 
     /**
@@ -1866,6 +1897,98 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         homeContinuation = null
         homeSeenTitles.clear()
         _homeLoadingMore.value = false
+
+        if (AppSettings.localModeEnabled.value) {
+            _homeRecentlyPlayedLoading.value = false
+            _homePendingShelves.value = 0
+            _topPicksLoading.value = true
+            viewModelScope.launch {
+                try {
+                    val feed = localHomeRepo.buildLocalHomeFeed()
+                    if (generation != homeLoadGeneration.get()) return@launch
+                    _localShelfSongs.clear()
+                    _localShelfSongs.putAll(feed.shelfSongs)
+                    if (feed.shelves.isNotEmpty()) {
+                        android.util.Log.i("BitChordLocal", "loadHome: published ${feed.shelves.size} shelves to _home")
+                        _home.value = UiState.Success(feed.shelves)
+                    } else {
+                        _home.value = UiState.Error(text(R.string.no_local_audio_found))
+                    }
+
+                    // Build Top Picks placard row (Daily Mixes, Heavy Rotation, and Moods)
+                    val localPicks = mutableListOf<TopPick>()
+                    val allLocal = LocalMediaRepository.getLocalMusic(getApplication())
+                    val songMap = allLocal.associateBy { it.videoId }
+
+                    // 1. Daily Mixes (up to 3 placards)
+                    val dailyMixes = LocalDailyMixStore.getDailyMixes(getApplication())
+                    dailyMixes.take(3).forEach { mix ->
+                        val cover = mix.coverArt ?: mix.songs.firstOrNull { !it.thumbnailUrl.isNullOrBlank() }?.thumbnailUrl
+                        localPicks.add(
+                            TopPick(
+                                kind = TopPickKind.NEW_RELEASE_MIX,
+                                title = mix.title,
+                                subtitle = mix.subtitle,
+                                images = listOfNotNull(cover),
+                                browseId = "local:dailymix:${mix.id}",
+                            )
+                        )
+                    }
+
+                    // 2. Heavy Rotation placard
+                    val weekly = ListeningStats.getWeeklyListeningTracks(limit = 10)
+                    if (weekly.isNotEmpty()) {
+                        val hrSongs = weekly.mapNotNull { entry ->
+                            songMap[entry.id] ?: allLocal.firstOrNull { s ->
+                                s.title.equals(entry.title, ignoreCase = true) && s.artist.equals(entry.artist, ignoreCase = true)
+                            }
+                        }
+                        if (hrSongs.isNotEmpty()) {
+                            val topCover = hrSongs.firstOrNull { !it.thumbnailUrl.isNullOrBlank() }?.thumbnailUrl
+                            localPicks.add(
+                                TopPick(
+                                    kind = TopPickKind.NEW_RELEASE_MIX,
+                                    title = "Heavy Rotation",
+                                    subtitle = hrSongs.take(3).map { it.artist }.distinct().joinToString(", "),
+                                    images = listOfNotNull(topCover),
+                                    browseId = "local:heavyrotation",
+                                )
+                            )
+                        }
+                    }
+
+                    // 3. Mood placards (contextual by time of day)
+                    val currentHour = java.time.LocalTime.now().hour
+                    val suggestedMoods = when {
+                        currentHour in 5..11 -> listOf(TopPickMood.MORNING, TopPickMood.ENERGY, TopPickMood.FEEL_GOOD)
+                        currentHour in 12..17 -> listOf(TopPickMood.FOCUS, TopPickMood.WORK, TopPickMood.MOTIVATION)
+                        currentHour in 18..22 -> listOf(TopPickMood.CHILL, TopPickMood.AFTER_HOURS, TopPickMood.RELAX)
+                        else -> listOf(TopPickMood.SLEEP, TopPickMood.RELAX, TopPickMood.CHILL)
+                    }
+                    suggestedMoods.forEach { mood ->
+                        localPicks.add(
+                            TopPick(
+                                kind = TopPickKind.MOOD,
+                                mood = mood,
+                            )
+                        )
+                    }
+
+                    if (generation == homeLoadGeneration.get()) {
+                        _topPicks.value = localPicks.ifEmpty { null }
+                        _topPicksLoading.value = false
+                    }
+                } catch (e: Throwable) {
+                    android.util.Log.e("BitChordLocal", "loadHome local feed failed", e)
+                    if (generation == homeLoadGeneration.get()) {
+                        _home.value = UiState.Error(e.friendly())
+                        _topPicksLoading.value = false
+                    }
+                }
+            }
+            return
+        }
+
         _homeRecentlyPlayedLoading.value = _signedIn.value
         // The core feed plus one browse per supplement. Recently played is left
         // out: it has its own skeleton at the head of the page rather than the
@@ -1883,7 +2006,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         }
                         .onFailure { failure ->
                             if (isCurrentHomeLoad(identity, generation) && _home.value !is UiState.Success) {
-                                _home.value = UiState.Error(failure.friendly())
+                                val localFeed = runCatching { localHomeRepo.buildLocalHomeFeed() }.getOrNull()
+                                if (localFeed != null && localFeed.shelves.isNotEmpty()) {
+                                    _localShelfSongs.clear()
+                                    _localShelfSongs.putAll(localFeed.shelfSongs)
+                                    _home.value = UiState.Success(localFeed.shelves)
+                                } else {
+                                    _home.value = UiState.Error(failure.friendly())
+                                }
                             }
                         }
                 } finally {
@@ -2037,6 +2167,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Refreshes the core feed without blanking the current Play page first. */
     private suspend fun refreshHome(identity: String?) = coroutineScope {
+        if (AppSettings.localModeEnabled.value) {
+            val feed = localHomeRepo.buildLocalHomeFeed()
+            _localShelfSongs.clear()
+            _localShelfSongs.putAll(feed.shelfSongs)
+            if (feed.shelves.isNotEmpty()) {
+                _home.value = UiState.Success(feed.shelves)
+            }
+            return@coroutineScope
+        }
         val recent = if (_signedIn.value) async { YtMusicRepository.homeRecentlyPlayed() } else null
         // Top Picks keeps to its hour; a pull refreshes the feed, not the
         // picks, unless the hour has already turned over.
@@ -2060,6 +2199,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * loaded — [homeContinuation] covers all three by construction.
      */
     fun loadMoreHome() {
+        if (AppSettings.localModeEnabled.value) return
         val token = homeContinuation ?: return
         if (_homeLoadingMore.value) return
         val identity = listenerKey()
@@ -2827,6 +2967,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     ?: BrowseType.PLAYLIST
             browseId.startsWith(LocalGroups.PREFIX) -> LocalGroups.typeOf(browseId) ?: fallback
             browseId.startsWith(OfflinePlaylists.PREFIX) -> BrowseType.PLAYLIST
+            browseId.startsWith("local:dailymix:") -> BrowseType.PLAYLIST
+            browseId == "local:heavyrotation" -> BrowseType.PLAYLIST
+            browseId.startsWith("local:album:") -> BrowseType.ALBUM
             browseId.startsWith("UC") -> BrowseType.ARTIST
             browseId.startsWith("MPREb") || browseId.startsWith("VLOLAK") || browseId.startsWith("OLAK") -> BrowseType.ALBUM
             browseId.startsWith("VL") || browseId.startsWith("PL") -> BrowseType.PLAYLIST
@@ -2951,6 +3094,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 name = localPlaylist.title
                 credit = getApplication<Application>().getString(R.string.local_playlist_subtitle, localPlaylist.songs.size)
                 artwork = localPlaylist.songs.firstOrNull { !it.thumbnailUrl.isNullOrBlank() }?.thumbnailUrl
+            }
+            if (browseId.startsWith("local:dailymix:")) {
+                val mixId = browseId.removePrefix("local:dailymix:")
+                val mix = LocalDailyMixStore.getDailyMixes(getApplication()).firstOrNull { it.id.toString() == mixId }
+                if (mix != null) {
+                    name = mix.title
+                    credit = mix.subtitle
+                    artwork = mix.coverArt ?: mix.songs.firstOrNull { !it.thumbnailUrl.isNullOrBlank() }?.thumbnailUrl
+                }
+            } else if (browseId.startsWith("local:album:")) {
+                val albumName = browseId.removePrefix("local:album:")
+                name = albumName
+                val songs = LocalMediaRepository.getLocalMusic(getApplication()).filter { it.albumName == albumName }
+                val leadArtist = songs.firstOrNull()?.artist.orEmpty()
+                credit = if (leadArtist.isNotBlank()) "$leadArtist • ${songs.size} tracks" else "${songs.size} tracks"
+                artwork = songs.firstOrNull { !it.thumbnailUrl.isNullOrBlank() }?.thumbnailUrl
             }
             // Named by the store rather than by whatever opened it, which
             // may be a "Playing from" label from before a rename.
@@ -3213,6 +3372,27 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             browseId == "local:downloads" ->
                 nonEmpty(Downloads.getDownloadedSongs(context)) { "No downloaded tracks" }
             browseId == CACHE_FOLDER_BROWSE_ID -> cachedSongsState()
+            browseId.startsWith("local:dailymix:") -> {
+                val mixId = browseId.removePrefix("local:dailymix:")
+                val targetMix = LocalDailyMixStore.getDailyMixes(context).firstOrNull { it.id.toString() == mixId }
+                nonEmpty(targetMix?.songs ?: emptyList()) { "No tracks in this Daily Mix" }
+            }
+            browseId == "local:heavyrotation" -> {
+                val weekly = ListeningStats.getWeeklyListeningTracks(limit = 30)
+                val allLocal = LocalMediaRepository.getLocalMusic(context)
+                val songMap = allLocal.associateBy { it.videoId }
+                val songs = weekly.mapNotNull { entry ->
+                    songMap[entry.id] ?: allLocal.firstOrNull { s ->
+                        s.title.equals(entry.title, ignoreCase = true) && s.artist.equals(entry.artist, ignoreCase = true)
+                    }
+                }
+                nonEmpty(songs) { "No heavy rotation tracks" }
+            }
+            browseId.startsWith("local:album:") -> {
+                val albumName = browseId.removePrefix("local:album:")
+                val songs = LocalMediaRepository.getLocalMusic(context).filter { it.albumName == albumName }
+                nonEmpty(songs) { "No tracks in this album" }
+            }
             browseId == "local:all" -> if (!LocalMediaRepository.hasStoragePermission(context)) {
                 UiState.Error(text(R.string.storage_required_read))
             } else {
