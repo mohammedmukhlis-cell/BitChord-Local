@@ -5,20 +5,20 @@
 
 <img src="Logo.png" alt="BitChord app icon" width="200" />
 
-# BitChord
+# BitChord Local
 
-### Aesthetic YouTube Music Client
-
-<br/>
-
-[![Latest release](https://img.shields.io/github/v/release/kushagrasinghx/BitChord?style=for-the-badge&labelColor=0d1117)](https://github.com/kushagrasinghx/BitChord/releases)
-[![License](https://img.shields.io/github/license/kushagrasinghx/BitChord?style=for-the-badge&labelColor=0d1117)](https://github.com/kushagrasinghx/BitChord/blob/main/LICENSE)
-[![Downloads](https://img.shields.io/github/downloads/kushagrasinghx/BitChord/total?style=for-the-badge&labelColor=0d1117)](https://github.com/kushagrasinghx/BitChord/releases)
-[![Listening now](https://api.bitchord.kushagrasingh.in/api/stats/live/badge.svg)](https://api.bitchord.kushagrasingh.in/api/stats/live)
+### Offline-First, Audiophile Local Music Companion for BitChord
 
 <br/>
 
-[**Download**](#download) · [**Features**](#features) · [**Contributing**](#contributing) · [**Support**](#support) · [**Disclaimer**](#disclaimer)
+[![Latest release](https://img.shields.io/github/v/release/mohammedmukhlis-cell/BitChord-Local?style=for-the-badge&labelColor=0d1117)](https://github.com/mohammedmukhlis-cell/BitChord-Local/releases)
+[![License](https://img.shields.io/github/license/mohammedmukhlis-cell/BitChord-Local?style=for-the-badge&labelColor=0d1117)](https://github.com/mohammedmukhlis-cell/BitChord-Local/blob/bitchord-local/LICENSE)
+[![Downloads](https://img.shields.io/github/downloads/mohammedmukhlis-cell/BitChord-Local/total?style=for-the-badge&labelColor=0d1117)](https://github.com/mohammedmukhlis-cell/BitChord-Local/releases)
+[![Upstream BitChord](https://img.shields.io/badge/Upstream-BitChord-blue?style=for-the-badge&labelColor=0d1117)](https://github.com/kushagrasinghx/BitChord)
+
+<br/>
+
+[**Download Releases**](https://github.com/mohammedmukhlis-cell/BitChord-Local/releases) · [**Local Features**](#key-enhancements-in-bitchord-local) · [**Upstream BitChord**](https://github.com/kushagrasinghx/BitChord) · [**Disclaimer**](#disclaimer)
 
 <br/>
 
@@ -27,21 +27,20 @@
 
 </div>
 
+> [!NOTE]
+> **BitChord Local** is an upstream-compatible, offline-first companion fork maintained by [Mukhlis](https://github.com/mohammedmukhlis-cell) with full credit to [Kushagra Singh](https://github.com/kushagrasinghx) and the official BitChord contributors. It adds a true offline-first local home feed (Daily Mixes, Quick Picks, Recents, heavy rotation), local AutoMix duration resolution, 32-bit bit-perfect DAC audio routing, and installs side-by-side (`com.music.bitchord.local`) alongside official BitChord.
+
 > [!IMPORTANT]
 > BitChord is not affiliated with, endorsed by, or connected to YouTube or Google in any way. Use it at your own discretion.
 
 ---
 
-## BitChord Local (Offline-Centric Companion)
-
-This repository is an upstream-compatible fork maintained by [Mukhlis](https://github.com/mohammedmukhlis-cell) with full credit to [Kushagra Singh](https://github.com/kushagrasinghx) and the official BitChord contributors.
-
 ### Key Enhancements in BitChord Local:
-- **Offline-First Home Feed**: Local Daily Mixes ("Mixed for You") and Quick Picks generated directly from device library and listening history.
-- **Local AutoMix & LoopMix**: Accurate duration resolution in `CrossfadeController` so DJ beatmatching, tempo stretching, and loop mixes work seamlessly on local music files.
+- **Offline-First Home Feed**: Local Daily Mixes ("Mixed for You"), Quick Picks, Recents, and Heavy Rotation generated directly from your on-device music library and listening stats.
+- **Local AutoMix & LoopMix**: Accurate duration resolution in `CrossfadeController` so DJ beatmatching, tempo stretching, and loop mixes work seamlessly on local music files without collapsing the playback window.
 - **High-Performance Caching**: In-memory mutex cache and disk-persisted daily mixes (`daily_mixes.json`), delivering sub-120ms cold-start latency.
-- **Side-by-Side Installation**: Packaged as `com.music.bitchord.local`, allowing it to sit alongside official BitChord on the same device.
-- **Hardware Bit-Perfect DAC Routing**: Direct 32-bit hardware DAC output (`BitPerfectMode.DAP_EXCLUSIVE`) for audiophile playback.
+- **Side-by-Side Coexistence**: Packaged as `com.music.bitchord.local`, running side-by-side with official BitChord on the same device with zero database or shared preference collisions.
+- **Hardware Bit-Perfect DAC Routing**: Direct 32-bit hardware DAC output (`BitPerfectMode.DAP_EXCLUSIVE`) for audiophile playback through the 3.5mm analog jack.
 
 ---
 
