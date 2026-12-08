@@ -1,6 +1,10 @@
 package com.music.bitchord.ui
 
 import android.app.Application
+import android.database.ContentObserver
+import android.os.Handler
+import android.os.Looper
+import android.provider.MediaStore
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.music.bitchord.R
@@ -244,8 +248,26 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val typeaheadResults: StateFlow<List<SearchResult>> = _typeaheadResults.asStateFlow()
 
     /** Where the Search tab looks — see [setSearchSource]. */
-    private val _searchSource = MutableStateFlow(SearchSource.YOUTUBE)
+    private val _searchSource = MutableStateFlow(
+        if (AppSettings.localModeEnabled.value) SearchSource.LIBRARY else SearchSource.YOUTUBE,
+    )
     val searchSource: StateFlow<SearchSource> = _searchSource.asStateFlow()
+
+    private var mediaRefreshJob: Job? = null
+    private val mediaObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
+        override fun onChange(selfChange: Boolean) {
+            mediaRefreshJob?.cancel()
+            mediaRefreshJob = viewModelScope.launch {
+                delay(2_000L)
+                LocalMediaRepository.invalidateCache()
+                LocalDailyMixStore.invalidateCache()
+                loadLibrarySongs()
+                if (AppSettings.localModeEnabled.value) {
+                    loadHome()
+                }
+            }
+        }
+    }
 
     /**
      * The Addons source's answer for the submitted query: every enabled addon
@@ -1597,10 +1619,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         startSuggestPipeline()
         startTypeaheadMediaPipeline()
         loadHome()
+        if (AppSettings.localModeEnabled.value) {
+            loadLibrarySongs()
+        }
         viewModelScope.launch {
-            AppSettings.localModeEnabled.drop(1).collect {
+            AppSettings.localModeEnabled.drop(1).collect { enabled ->
+                _searchSource.value = if (enabled) SearchSource.LIBRARY else SearchSource.YOUTUBE
+                if (enabled) loadLibrarySongs()
                 loadHome()
             }
+        }
+        runCatching {
+            app.contentResolver.registerContentObserver(
+                MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                true,
+                mediaObserver,
+            )
         }
         // Explore waits for its tab (see [onExploreShown]): its category list
         // and the dozen-odd artwork browses after it went out at launch with
@@ -1920,9 +1954,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     val allLocal = LocalMediaRepository.getLocalMusic(getApplication())
                     val songMap = allLocal.associateBy { it.videoId }
 
-                    // 1. Daily Mixes (up to 3 placards)
+                    // 1. Daily Mixes (up to 4 placards)
                     val dailyMixes = LocalDailyMixStore.getDailyMixes(getApplication())
-                    dailyMixes.take(3).forEach { mix ->
+                    dailyMixes.take(4).forEach { mix ->
                         val cover = mix.coverArt ?: mix.songs.firstOrNull { !it.thumbnailUrl.isNullOrBlank() }?.thumbnailUrl
                         localPicks.add(
                             TopPick(
@@ -2970,6 +3004,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             browseId.startsWith("local:dailymix:") -> BrowseType.PLAYLIST
             browseId == "local:heavyrotation" -> BrowseType.PLAYLIST
             browseId.startsWith("local:album:") -> BrowseType.ALBUM
+            browseId.startsWith("local:artist:") -> BrowseType.ARTIST
             browseId.startsWith("UC") -> BrowseType.ARTIST
             browseId.startsWith("MPREb") || browseId.startsWith("VLOLAK") || browseId.startsWith("OLAK") -> BrowseType.ALBUM
             browseId.startsWith("VL") || browseId.startsWith("PL") -> BrowseType.PLAYLIST
@@ -3109,6 +3144,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 val songs = LocalMediaRepository.getLocalMusic(getApplication()).filter { it.albumName == albumName }
                 val leadArtist = songs.firstOrNull()?.artist.orEmpty()
                 credit = if (leadArtist.isNotBlank()) "$leadArtist • ${songs.size} tracks" else "${songs.size} tracks"
+                artwork = songs.firstOrNull { !it.thumbnailUrl.isNullOrBlank() }?.thumbnailUrl
+            } else if (browseId.startsWith("local:artist:")) {
+                val artistName = browseId.removePrefix("local:artist:")
+                name = artistName
+                val songs = LocalMediaRepository.getLocalMusic(getApplication()).filter {
+                    LocalDailyMixStore.leadArtistOf(it.artist).equals(artistName, ignoreCase = true) ||
+                        it.artist.equals(artistName, ignoreCase = true)
+                }
+                val albumCount = songs.mapNotNull { it.albumName?.takeIf(String::isNotBlank) }.distinct().size
+                credit = if (albumCount > 0) "$albumCount albums • ${songs.size} tracks" else "${songs.size} tracks"
                 artwork = songs.firstOrNull { !it.thumbnailUrl.isNullOrBlank() }?.thumbnailUrl
             }
             // Named by the store rather than by whatever opened it, which
@@ -3392,6 +3437,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 val albumName = browseId.removePrefix("local:album:")
                 val songs = LocalMediaRepository.getLocalMusic(context).filter { it.albumName == albumName }
                 nonEmpty(songs) { "No tracks in this album" }
+            }
+            browseId.startsWith("local:artist:") -> {
+                val artistName = browseId.removePrefix("local:artist:")
+                val stats = runCatching { ListeningStats.allTrackEntriesSnapshot() }.getOrElse { emptyMap() }
+                val songs = LocalMediaRepository.getLocalMusic(context)
+                    .filter {
+                        LocalDailyMixStore.leadArtistOf(it.artist).equals(artistName, ignoreCase = true) ||
+                            it.artist.equals(artistName, ignoreCase = true)
+                    }
+                    .sortedWith(
+                        compareByDescending<Song> { stats[it.videoId]?.plays ?: 0 }
+                            .thenBy { it.albumName.orEmpty() }
+                            .thenBy { it.trackNumber ?: Int.MAX_VALUE }
+                            .thenBy { it.title }
+                    )
+                nonEmpty(songs) { "No tracks by $artistName" }
             }
             browseId == "local:all" -> if (!LocalMediaRepository.hasStoragePermission(context)) {
                 UiState.Error(text(R.string.storage_required_read))
@@ -4088,6 +4149,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         message?.contains("401") == true || message?.contains("403") == true ->
             text(R.string.youtube_request_rejected)
         else -> message ?: text(R.string.something_went_wrong)
+    }
+
+    override fun onCleared() {
+        runCatching { getApplication<Application>().contentResolver.unregisterContentObserver(mediaObserver) }
+        super.onCleared()
     }
 
     private fun text(id: Int): String = getApplication<Application>().getString(id)

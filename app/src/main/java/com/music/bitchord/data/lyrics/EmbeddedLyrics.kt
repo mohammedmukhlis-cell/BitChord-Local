@@ -3,6 +3,7 @@ package com.music.bitchord.data.lyrics
 import android.content.Context
 import android.net.Uri
 import com.music.bitchord.data.DebugLog as Log
+import com.music.bitchord.data.LocalMediaRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
@@ -98,10 +99,14 @@ object EmbeddedLyrics {
      */
     fun isSynced(lines: List<LyricLine>): Boolean = lines.any { it.timeMs > 0L }
 
-    /** The raw LRC text for the file, preferring this app's word-timed field. */
-    private fun read(context: Context, uri: Uri): String? =
-        sidecar(uri.path.takeIf { uri.scheme == "file" })
+    /** The raw LRC text for the file, preferring sidecar LRC over embedded tags. */
+    private fun read(context: Context, uri: Uri): String? {
+        val filePath = uri.path.takeIf { uri.scheme == "file" }
+        val resolvedPath = filePath ?: LocalMediaRepository.pathOf(uri.toString())
+        return sidecar(filePath)
+            ?: audioSidecar(resolvedPath)
             ?: open(context, uri)?.use { fromBytes(it.readAtMost(MAX_TAG_BYTES)) }
+    }
 
     /**
      * The `lyrics.lrc` written next to the offline package playlist at [path].
@@ -119,7 +124,18 @@ object EmbeddedLyrics {
     internal fun sidecar(path: String?): String? {
         val playlist = path?.let(::File)?.takeIf { it.name.endsWith(".m3u8", ignoreCase = true) }
             ?: return null
-        val file = File(playlist.parentFile ?: return null, "lyrics.lrc")
+        return readLrcFile(File(playlist.parentFile ?: return null, "lyrics.lrc"))
+    }
+
+    /** Sidecar `.lrc` file sharing the same basename as the audio file at [path]. */
+    internal fun audioSidecar(path: String?): String? {
+        val audio = path?.takeIf { it.isNotBlank() }?.let(::File) ?: return null
+        val stem = audio.name.substringBeforeLast('.', "").takeIf { it.isNotBlank() } ?: return null
+        val parent = audio.parentFile ?: return null
+        return readLrcFile(File(parent, "$stem.lrc")) ?: readLrcFile(File(parent, "$stem.LRC"))
+    }
+
+    private fun readLrcFile(file: File): String? {
         // Bounded for the same reason [MAX_TAG_BYTES] is: this is read into a
         // string, and the size on disk is the only thing that says how big one.
         if (!file.isFile || file.length() !in 1..MAX_TAG_BYTES.toLong()) return null

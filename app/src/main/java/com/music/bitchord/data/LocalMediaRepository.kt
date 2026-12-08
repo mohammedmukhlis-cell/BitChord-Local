@@ -23,6 +23,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 object LocalMediaRepository {
 
@@ -35,9 +36,21 @@ object LocalMediaRepository {
     // of each running their own full query in parallel.
     @Volatile private var cachedMusic: List<Song>? = null
     private val cacheMutex = Mutex()
+    private val genreByUri = ConcurrentHashMap<String, String>()
+    private val pathByUri = ConcurrentHashMap<String, String>()
 
     /** Invalidates the in-memory cache (call after the user grants storage permission). */
-    fun invalidateCache() { cachedMusic = null }
+    fun invalidateCache() {
+        cachedMusic = null
+        genreByUri.clear()
+        pathByUri.clear()
+    }
+
+    /** O(1) genre lookup populated during MediaStore scans on Android 11+. */
+    fun genreOf(song: Song): String? = song.localUri?.let { genreByUri[it] }
+
+    /** O(1) file path lookup populated during MediaStore scans. */
+    fun pathOf(uri: String): String? = pathByUri[uri]
 
     // `mp4` only ever reaches this list as an audio row — MediaStore files a
     // video .mp4 under Video, not Audio — so it is the audio-only MP4s Dolby
@@ -299,18 +312,21 @@ object LocalMediaRepository {
         extraLocalMusic?.invoke(context, songs) ?: songs
     }
 
-    private val AUDIO_PROJECTION = arrayOf(
-        MediaStore.Audio.Media._ID,
-        MediaStore.Audio.Media.DISPLAY_NAME,
-        MediaStore.Audio.Media.TITLE,
-        MediaStore.Audio.Media.ARTIST,
-        MediaStore.Audio.Media.ALBUM,
-        MediaStore.Audio.Media.DURATION,
-        MediaStore.Audio.Media.DATA,
-        MediaStore.Audio.Media.DATE_ADDED,
-        MediaStore.Audio.Media.DATE_MODIFIED,
-        MediaStore.Audio.Media.TRACK,
-    )
+    private val AUDIO_PROJECTION = buildList {
+        add(MediaStore.Audio.Media._ID)
+        add(MediaStore.Audio.Media.DISPLAY_NAME)
+        add(MediaStore.Audio.Media.TITLE)
+        add(MediaStore.Audio.Media.ARTIST)
+        add(MediaStore.Audio.Media.ALBUM)
+        add(MediaStore.Audio.Media.DURATION)
+        add(MediaStore.Audio.Media.DATA)
+        add(MediaStore.Audio.Media.DATE_ADDED)
+        add(MediaStore.Audio.Media.DATE_MODIFIED)
+        add(MediaStore.Audio.Media.TRACK)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            add(MediaStore.Audio.Media.GENRE)
+        }
+    }.toTypedArray()
 
     /**
      * Where [AUDIO_PROJECTION]'s columns landed in one cursor, looked up once
@@ -330,12 +346,24 @@ object LocalMediaRepository {
         val dateAdded = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DATE_ADDED)
         val dateModified = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DATE_MODIFIED)
         val track = cursor.getColumnIndex(MediaStore.Audio.Media.TRACK)
+        val genre = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            cursor.getColumnIndex(MediaStore.Audio.Media.GENRE)
+        } else {
+            -1
+        }
 
         fun song(cursor: Cursor, videoIdByUri: Map<String, String>): Song {
             val rowId = cursor.getLong(id)
             val name = cursor.getString(displayName).orEmpty()
             val durationMs = cursor.getLong(duration)
             val contentUri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, rowId).toString()
+            val path = cursor.getString(data)?.takeIf { it.isNotBlank() }
+            if (path != null) {
+                pathByUri[contentUri] = path
+            }
+            if (genre >= 0) {
+                cursor.getString(genre).cleanTag()?.let { genreByUri[contentUri] = it }
+            }
             val songTitle = cursor.getString(title).cleanTag()?.removeAudioExtension()
                 ?: name.substringBeforeLast('.').takeIf { it.isNotBlank() }
                 ?: "Track $rowId"
@@ -344,15 +372,22 @@ object LocalMediaRepository {
             } else {
                 null
             }
+            val resolvedVideoId = videoIdByUri[contentUri] ?: contentUri
+            val isPureLocal = resolvedVideoId == contentUri
+            val artistStr = cursor.getString(artist).cleanTag() ?: "Unknown Artist"
+            val leadArtist = if (isPureLocal) LocalDailyMixStore.leadArtistOf(artistStr) else ""
+            val albumStr = cursor.getString(album).cleanTag()
             return Song(
-                videoId = videoIdByUri[contentUri] ?: contentUri,
+                videoId = resolvedVideoId,
                 title = songTitle,
-                artist = cursor.getString(artist).cleanTag() ?: "Unknown Artist",
+                artist = artistStr,
                 thumbnailUrl = trackArtworkUrl(contentUri),
                 durationText = durationMs.takeIf { it > 0 }?.let { formatDuration(it) },
-                albumName = cursor.getString(album).cleanTag(),
+                albumName = albumStr,
+                artistId = if (isPureLocal && leadArtist.isNotBlank()) "local:artist:$leadArtist" else null,
+                albumId = if (isPureLocal && !albumStr.isNullOrBlank()) "local:album:$albumStr" else null,
                 localUri = contentUri,
-                localPath = cursor.getString(data),
+                localPath = path,
                 localDateAddedSeconds = cursor.getLong(dateAdded),
                 localDateModifiedSeconds = cursor.getLong(dateModified),
                 trackNumber = trackNumber,

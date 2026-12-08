@@ -1,11 +1,14 @@
 package com.music.bitchord.playback
 
+import android.content.Context
+import com.music.bitchord.data.LocalSmartEngine
 import com.music.bitchord.data.YtMusicRepository
 import com.music.bitchord.data.listentogether.ListenTogether
 import com.music.bitchord.data.model.SearchFilter
 import com.music.bitchord.data.model.SearchResult
 import com.music.bitchord.data.model.QueueTier
 import com.music.bitchord.data.model.Song
+import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.data.sources.SourceRegistry
 import com.music.bitchord.data.sources.TrackMatcher
 import com.music.bitchord.playback.QueueCoordinator.asQueueEntry
@@ -100,7 +103,13 @@ suspend fun loadAutoplayTracks(
     existing: List<Song>,
     seedSong: Song,
     limit: Int = MAX_QUEUED_AUTOPLAY,
+    context: Context? = null,
 ): Result<List<Song>> {
+    if (context != null && (AppSettings.localModeEnabled.value || seedSong.localUri != null)) {
+        val localTracks = LocalSmartEngine.buildLocalAutoplayQueue(context, existing, seedSong, limit)
+        if (localTracks.isNotEmpty()) return Result.success(localTracks)
+        if (AppSettings.localModeEnabled.value) return Result.success(emptyList())
+    }
     val seed = youtubeSeedFor(seedSong) ?: return Result.success(emptyList())
     // A music video plays on with music videos, as YouTube Music does — unless
     // they would only be converted again, when the station's songs are the answer.

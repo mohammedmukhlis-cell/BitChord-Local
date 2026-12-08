@@ -53,34 +53,6 @@ class LocalMusicHomeRepository(private val context: Context) {
             }
         }.onFailure { Log.e("BitChordLocal", "Failed building Recents shelf", it) }
 
-        // 2. DAILY MIXES ("Daily Mixes" shelf)
-        runCatching {
-            val dailyMixes = LocalDailyMixStore.getDailyMixes(context)
-            if (dailyMixes.isNotEmpty()) {
-                val mixCards = dailyMixes.map { mix ->
-                    ShelfItem(
-                        title = mix.title,
-                        subtitle = mix.subtitle,
-                        thumbnailUrl = mix.coverArt ?: mix.songs.firstOrNull { !it.thumbnailUrl.isNullOrBlank() }?.thumbnailUrl,
-                        videoId = null,
-                        browseId = "local:dailymix:${mix.id}",
-                    )
-                }
-                shelves.add(
-                    HomeShelf(
-                        title = "Daily Mixes",
-                        items = mixCards,
-                        subtitle = "Made for you • Refreshed daily",
-                    ),
-                )
-                dailyMixes.forEach { mix ->
-                    shelfSongs[mix.title] = mix.songs
-                }
-                shelfSongs["Daily Mixes"] = dailyMixes.first().songs
-                Log.i("BitChordLocal", "Added shelf 'Daily Mixes' with ${dailyMixes.size} mixes")
-            }
-        }.onFailure { Log.e("BitChordLocal", "Failed building Daily Mixes shelf", it) }
-
         // 3. DAILY STATS: "Today's Highlights"
         runCatching {
             val dailyEntries = ListeningStats.getDailyListeningTracks(limit = 20)

@@ -135,6 +135,7 @@ import com.music.bitchord.auth.WebSessionMode
 import com.music.bitchord.auth.YtMusicLoginScreen
 import com.music.bitchord.data.AppUpdateChecker
 import com.music.bitchord.data.LocalMediaRepository
+import com.music.bitchord.data.LocalSmartEngine
 import com.music.bitchord.data.listentogether.JamInviteLink
 import com.music.bitchord.data.listentogether.ListenTogether
 import com.music.bitchord.data.listentogether.partyQueueIndexOf
@@ -1731,6 +1732,7 @@ private fun BitChordApp(
                     existing = listOf(seed),
                     seedSong = seed,
                     limit = INITIAL_RADIO_TRACKS,
+                    context = context,
                 ).getOrElse {
                     if (request == playRequestGeneration) {
                         Toast.makeText(context, R.string.couldnt_load_tracks, Toast.LENGTH_SHORT).show()
@@ -1785,6 +1787,17 @@ private fun BitChordApp(
             }
         }
     }
+    fun startLocalMood(mood: TopPickMood, label: String) {
+        scope.launch {
+            val moodSongs = LocalSmartEngine.buildMoodQueue(context, mood, limit = 30)
+            if (moodSongs.isNotEmpty()) {
+                playFrom(moodSongs, 0, QueueSource(label, PlaybackSourceType.HOME))
+            } else {
+                Toast.makeText(context, R.string.no_local_audio_found, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
     /**
      * A Top Picks card: opens the release, or starts the station behind it.
      *
@@ -1804,16 +1817,7 @@ private fun BitChordApp(
                 thumbnailUrl = pick.images.firstOrNull(),
             )
         } else if (pick.kind == TopPickKind.MOOD && AppSettings.localModeEnabled.value) {
-            val mood = pick.mood ?: TopPickMood.FEEL_GOOD
-            scope.launch {
-                val allSongs = LocalMediaRepository.getLocalMusic(context)
-                if (allSongs.isNotEmpty()) {
-                    val moodSongs = allSongs.shuffled().take(30)
-                    playFrom(moodSongs, 0, QueueSource(label, PlaybackSourceType.HOME))
-                } else {
-                    Toast.makeText(context, R.string.no_local_audio_found, Toast.LENGTH_SHORT).show()
-                }
-            }
+            startLocalMood(pick.mood ?: TopPickMood.FEEL_GOOD, label)
         } else if (controller != null && !refusedByHost()) {
             val request = ++playRequestGeneration
             scope.launch {
@@ -1847,15 +1851,7 @@ private fun BitChordApp(
      */
     val playMood: (TopPickMood, String) -> Unit = { mood, title ->
         if (AppSettings.localModeEnabled.value) {
-            scope.launch {
-                val allSongs = LocalMediaRepository.getLocalMusic(context)
-                if (allSongs.isNotEmpty()) {
-                    val moodSongs = allSongs.shuffled().take(30)
-                    playFrom(moodSongs, 0, QueueSource(title, PlaybackSourceType.HOME))
-                } else {
-                    Toast.makeText(context, R.string.no_local_audio_found, Toast.LENGTH_SHORT).show()
-                }
-            }
+            startLocalMood(mood, title)
         } else {
             val hints = topPicks?.firstOrNull { it.kind == TopPickKind.MOOD }?.hints
             openTopPick(

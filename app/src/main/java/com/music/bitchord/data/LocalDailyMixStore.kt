@@ -10,6 +10,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.time.LocalDate
+import java.util.Locale
 import kotlin.random.Random
 
 data class DailyMix(
@@ -22,8 +23,41 @@ data class DailyMix(
 
 object LocalDailyMixStore {
     private const val FILE_NAME = "daily_mixes.json"
+    private const val CACHE_VERSION = 4
+    private val SINGLE_ARTIST_EXCEPTIONS = setOf(
+        "ac/dc",
+        "tyler, the creator",
+        "the army/ the navy",
+    )
+    private val CREDIT_SPLIT = Regex(
+        """\s*,\s*|\s*;\s*|\s*/\s*|\s+&\s+|\s+[x×]\s+|\s+(?:feat\.?|ft\.?|featuring|with)\s+""",
+        RegexOption.IGNORE_CASE,
+    )
+
     @Volatile private var cachedMixes: List<DailyMix>? = null
     @Volatile private var cachedEpochDay: Long = -1L
+
+    /** Splits an artist credit string into individual normalized artist names. */
+    fun splitArtistCredits(rawArtist: String): List<String> {
+        val trimmed = rawArtist.trim()
+        if (trimmed.isBlank() || trimmed == "<unknown>" || trimmed.equals("Unknown Artist", ignoreCase = true)) {
+            return emptyList()
+        }
+        if (trimmed.lowercase(Locale.ROOT) in SINGLE_ARTIST_EXCEPTIONS) {
+            return listOf(trimmed)
+        }
+        return trimmed.split(CREDIT_SPLIT)
+            .map { it.trim() }
+            .filter { it.isNotBlank() && it != "<unknown>" && !it.equals("Unknown Artist", ignoreCase = true) }
+    }
+
+    /** Extracts the normalized lead artist from a track's artist credit string. */
+    fun leadArtistOf(rawArtist: String): String = splitArtistCredits(rawArtist).firstOrNull().orEmpty()
+
+    fun invalidateCache() {
+        cachedMixes = null
+        cachedEpochDay = -1L
+    }
 
     suspend fun getDailyMixes(context: Context): List<DailyMix> = withContext(Dispatchers.IO) {
         val today = LocalDate.now().toEpochDay()
@@ -37,8 +71,9 @@ object LocalDailyMixStore {
         if (file.exists()) {
             val restored = runCatching {
                 val json = JSONObject(file.readText())
+                val version = json.optInt("version", 1)
                 val epochDay = json.optLong("epochDay", -1L)
-                if (epochDay == today) {
+                if (version == CACHE_VERSION && epochDay == today) {
                     val songMap = allSongs.associateBy { it.videoId }
                     val mixesArray = json.optJSONArray("mixes") ?: JSONArray()
                     val result = mutableListOf<DailyMix>()
@@ -70,68 +105,113 @@ object LocalDailyMixStore {
 
         // 2. Generate new daily mixes based on user's play history and library
         val topSummary = runCatching { ListeningStats.summary(ReplayPeriod.ALL_TIME) }.getOrNull()
-        val topArtistsFromStats = topSummary?.artists?.map { it.title.lowercase().trim() }?.filter { it.isNotBlank() }.orEmpty()
+        val topArtistsFromStats = topSummary?.artists
+            ?.map { leadArtistOf(it.title).lowercase(Locale.ROOT) }
+            ?.filter { it.isNotBlank() }
+            .orEmpty()
 
-        // Group local songs by normalized artist
+        // Group local songs by normalized case-insensitive lead artist
         val artistSongMap = mutableMapOf<String, MutableList<Song>>()
+        val artistDisplayMap = mutableMapOf<String, String>()
         allSongs.forEach { song ->
-            val cleanArtist = song.artist.trim()
-            if (cleanArtist.isNotBlank() && cleanArtist != "<unknown>") {
-                artistSongMap.getOrPut(cleanArtist) { mutableListOf() }.add(song)
+            val lead = leadArtistOf(song.artist)
+            if (lead.isNotBlank()) {
+                val key = lead.lowercase(Locale.ROOT)
+                artistSongMap.getOrPut(key) { mutableListOf() }.add(song)
+                artistDisplayMap.putIfAbsent(key, lead)
             }
         }
 
         // Rank artists: presence in ListeningStats first, then library count
         val rankedArtists = artistSongMap.keys.sortedWith(
-            compareBy<String> { artist ->
-                val statIndex = topArtistsFromStats.indexOfFirst { it.contains(artist.lowercase()) || artist.lowercase().contains(it) }
-                if (statIndex >= 0) statIndex else 1000 + (1000 - (artistSongMap[artist]?.size ?: 0))
+            compareBy<String> { artistKey ->
+                val statIndex = topArtistsFromStats.indexOfFirst {
+                    it.contains(artistKey) || artistKey.contains(it)
+                }
+                if (statIndex >= 0) statIndex else 1000 + (1000 - (artistSongMap[artistKey]?.size ?: 0))
             }
         )
 
+        // Precompute dominant genre & parent folder per artist for vibe clustering
+        val artistGenreMap = artistSongMap.mapValues { (_, songs) ->
+            songs.mapNotNull { LocalMediaRepository.genreOf(it)?.lowercase(Locale.ROOT)?.trim()?.takeIf(String::isNotBlank) }
+                .groupingBy { it }.eachCount().maxByOrNull { it.value }?.key
+        }
+        val artistFolderMap = artistSongMap.mapValues { (_, songs) ->
+            songs.mapNotNull { s -> s.localPath?.let { File(it).parent } }
+                .groupingBy { it }.eachCount().maxByOrNull { it.value }?.key
+        }
+
         val mixes = mutableListOf<DailyMix>()
         val usedSongIds = mutableSetOf<String>()
-        val numMixes = minOf(6, (rankedArtists.size + 1) / 2).coerceAtLeast(1)
+        val usedArtists = mutableSetOf<String>()
+        val numMixes = minOf(6, (rankedArtists.size / 2).coerceAtLeast(1)).coerceAtMost(rankedArtists.size.coerceAtLeast(1))
 
         for (mixIndex in 1..numMixes) {
-            val anchorArtist = rankedArtists.getOrNull(mixIndex - 1) ?: break
+            val anchorArtist = rankedArtists.firstOrNull { it !in usedArtists } ?: break
+            usedArtists.add(anchorArtist)
+            val anchorGenre = artistGenreMap[anchorArtist]
+            val anchorFolder = artistFolderMap[anchorArtist]
+
             val seed = today * 7919L + mixIndex * 31L
             val rng = Random(seed)
 
             val mixSongs = mutableListOf<Song>()
             val mixArtists = LinkedHashSet<String>()
+            val mixArtistKeys = LinkedHashSet<String>()
+
+            fun addMixSong(song: Song): Boolean {
+                if (!usedSongIds.add(song.videoId)) return false
+                mixSongs.add(song)
+                val lead = leadArtistOf(song.artist).ifBlank { song.artist.trim() }
+                val key = lead.lowercase(Locale.ROOT)
+                if (key.isNotBlank() && key != "<unknown>" && mixArtistKeys.add(key)) {
+                    mixArtists.add(artistDisplayMap[key] ?: lead)
+                }
+                return true
+            }
 
             // 1. Add songs from anchor artist
             val anchorSongs = artistSongMap[anchorArtist].orEmpty().shuffled(rng)
-            anchorSongs.take(8).forEach { song ->
-                if (usedSongIds.add(song.videoId)) {
-                    mixSongs.add(song)
-                    mixArtists.add(song.artist)
-                }
-            }
+            anchorSongs.take(8).forEach { addMixSong(it) }
 
-            // 2. Add songs from related artists
-            val relatedCandidates = rankedArtists.filter { it != anchorArtist && it !in mixArtists }
+            // 2. Add songs from related unused artists, scored by genre + folder affinity
+            val futureReserve = (numMixes - mixIndex).coerceAtLeast(0)
+            val relatedCandidates = rankedArtists
+                .filter { it !in usedArtists }
+                .sortedWith(
+                    compareByDescending<String> { cand ->
+                        var affinity = 0
+                        if (anchorGenre != null && artistGenreMap[cand] == anchorGenre) affinity += 3
+                        if (anchorFolder != null && artistFolderMap[cand] == anchorFolder) affinity += 2
+                        affinity
+                    }.thenBy { cand ->
+                        rankedArtists.indexOf(cand)
+                    }
+                )
             for (rel in relatedCandidates) {
                 if (mixSongs.size >= 25) break
+                val remainingUnused = rankedArtists.count { it !in usedArtists }
+                if (mixSongs.size >= 10 && remainingUnused <= futureReserve) break
+
                 val relSongs = artistSongMap[rel].orEmpty().shuffled(rng)
-                relSongs.take(4).forEach { s ->
-                    if (mixSongs.size < 25 && usedSongIds.add(s.videoId)) {
-                        mixSongs.add(s)
-                        mixArtists.add(s.artist)
+                var addedFromRel = 0
+                relSongs.take(5).forEach { s ->
+                    if (mixSongs.size < 25 && addMixSong(s)) {
+                        addedFromRel++
                     }
+                }
+                if (addedFromRel > 0) {
+                    usedArtists.add(rel)
                 }
             }
 
-            // 3. Filler from library if needed
-            if (mixSongs.size < 15) {
+            // 3. Filler from remaining library only if mix is still thin
+            if (mixSongs.size < 12) {
                 val filler = allSongs.filter { it.videoId !in usedSongIds }.shuffled(rng)
                 for (s in filler) {
-                    if (mixSongs.size >= 20) break
-                    if (usedSongIds.add(s.videoId)) {
-                        mixSongs.add(s)
-                        mixArtists.add(s.artist)
-                    }
+                    if (mixSongs.size >= 18) break
+                    addMixSong(s)
                 }
             }
 
@@ -153,6 +233,7 @@ object LocalDailyMixStore {
         // Persist to disk for instant load on subsequent launches
         runCatching {
             val root = JSONObject()
+            root.put("version", CACHE_VERSION)
             root.put("epochDay", today)
             val array = JSONArray()
             mixes.forEach { mix ->

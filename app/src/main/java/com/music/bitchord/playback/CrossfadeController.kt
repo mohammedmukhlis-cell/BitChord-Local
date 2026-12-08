@@ -1375,6 +1375,27 @@ class CrossfadeController(
         if (currentItem.isVideoOrigin || nextItem.isVideoOrigin) return
         requestAnalysis(currentItem, duration)
         requestAnalysis(nextItem, nextItemDurationMs(nextIndex, nextItem))
+
+        // Pre-warm upcoming local files in background only after active pair is measured
+        if (!analysisFor(currentItem).isUsable || !analysisFor(nextItem).isUsable) return
+        val timeline = player.currentTimeline
+        if (timeline.isEmpty) return
+        val currentIndex = player.currentMediaItemIndex
+        var cursor = nextIndex
+        for (step in 0 until 2) {
+            val aheadIdx = timeline.getNextWindowIndex(cursor, player.repeatMode, player.shuffleModeEnabled)
+            if (aheadIdx == C.INDEX_UNSET || aheadIdx == currentIndex || aheadIdx == nextIndex) break
+            val aheadItem = player.getMediaItemAt(aheadIdx)
+            val scheme = aheadItem.localConfiguration?.uri?.scheme?.lowercase(Locale.ROOT)
+            if ((scheme == "content" || scheme == "file") &&
+                !aheadItem.isVideoOrigin &&
+                !analysisFor(aheadItem).isUsable
+            ) {
+                requestAnalysis(aheadItem, nextItemDurationMs(aheadIdx, aheadItem))
+                break
+            }
+            cursor = aheadIdx
+        }
     }
 
     /**
