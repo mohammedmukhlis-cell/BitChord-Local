@@ -132,18 +132,19 @@ class BitChordApplication : Application(), SingletonImageLoader.Factory, Configu
         // await [awaitBackgroundInit] rather than blocking startup.
         thread(name = "startup-init") {
             try {
-                SourceRegistry.init(this)
-                AndroidStreamHooks.initInnerTubeX(this)
+                runCatching { SourceRegistry.init(this) }
+                    .onFailure { android.util.Log.e("BitChord", "Source registry initialization failed", it) }
+                runCatching { AndroidStreamHooks.initInnerTubeX(this) }
+                    .onFailure { android.util.Log.e("BitChord", "InnerTube initialization failed", it) }
                 // Its own directory: canvas clips are looping video, not audio, and
                 // belong in a cache AudioCache's own limit and eviction policy were
                 // never sized for. See CanvasCache's doc for why this one exists at
                 // all — it is the fix for canvas clips re-fetching the same few
                 // seconds of video from the network on every loop.
-                CanvasCache.init(this)
+                runCatching { CanvasCache.init(this) }
+                    .onFailure { android.util.Log.e("BitChord", "Canvas cache initialization failed", it) }
+            } finally {
                 backgroundInitReady.complete(Unit)
-            } catch (failure: Throwable) {
-                backgroundInitReady.completeExceptionally(failure)
-                throw failure
             }
         }
         // Migration-safe: an old single cookie becomes the first encrypted

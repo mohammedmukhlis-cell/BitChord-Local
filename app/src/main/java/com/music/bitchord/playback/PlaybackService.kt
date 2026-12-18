@@ -1854,8 +1854,12 @@ class PlaybackService : MediaLibraryService() {
             // usually *not* the one playing, which is exactly why the lines
             // have to say. See [TrackLog.about].
             val about = TrackLog.about(mediaIdIn(dataSpec.uri))
-            runBlocking(about) {
-                (applicationContext as BitChordApplication).awaitBackgroundInit()
+            val isLocalFile = dataSpec.uri.authority != "source" &&
+                (dataSpec.uri.scheme == "content" || dataSpec.uri.scheme == "file")
+            if (!isLocalFile) {
+                runBlocking(about) {
+                    (applicationContext as? BitChordApplication)?.awaitBackgroundInit()
+                }
             }
             // A source-backed track is resolved by whichever source can serve
             // it, which is not necessarily the one it was queued from — see

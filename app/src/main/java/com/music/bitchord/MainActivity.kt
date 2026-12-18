@@ -2143,7 +2143,7 @@ private fun BitChordApp(
         // its rows, and half-serving a request would spend it.
         val session = controller ?: return@LaunchedEffect
         if (request !is LinkRequest.Resume && request !is LinkRequest.LocalFile) {
-            (context.applicationContext as BitChordApplication).awaitBackgroundInit()
+            (context.applicationContext as? BitChordApplication)?.awaitBackgroundInit()
         }
         when (request) {
             is LinkRequest.Track -> {
