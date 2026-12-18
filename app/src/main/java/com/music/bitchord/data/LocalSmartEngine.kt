@@ -451,31 +451,34 @@ object LocalSmartEngine {
         val nowMs = System.currentTimeMillis()
         val profiles = buildArtistProfiles(allSongs, store, nowMs)
 
-        val songsByArtist = HashMap<String, MutableList<Song>>()
         val genresByArtist = HashMap<String, MutableSet<String>>()
         val collabPartners = HashSet<String>()
+        val songsByArtist = groupByNormalizedLocalName(allSongs) {
+            allArtistCreditsOf(it).firstOrNull()
+        }
 
         for (song in allSongs) {
             val credits = allArtistCreditsOf(song)
-            val hasTarget = credits.any { it.lowercase(Locale.ROOT) == targetLower }
+            val hasTarget = credits.any { it.normalizedLocalNameKey() == targetLower }
             if (hasTarget) {
                 credits.forEach { c ->
-                    if (c.lowercase(Locale.ROOT) != targetLower) collabPartners.add(c.lowercase(Locale.ROOT))
+                    if (c.normalizedLocalNameKey() != targetLower) {
+                        collabPartners.add(c.normalizedLocalNameKey())
+                    }
                 }
             }
             val lead = credits.firstOrNull() ?: continue
             val genre = LocalMediaRepository.genreOf(song)?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotBlank() }
-            songsByArtist.getOrPut(lead) { ArrayList() }.add(song)
-            if (genre != null) genresByArtist.getOrPut(lead.lowercase(Locale.ROOT)) { HashSet() }.add(genre)
+            if (genre != null) genresByArtist.getOrPut(lead.normalizedLocalNameKey()) { HashSet() }.add(genre)
         }
 
         val targetProfile = profiles[targetLower]
         val targetGenres = genresByArtist[targetLower].orEmpty()
 
-        songsByArtist.entries
-            .filter { (name, list) -> name.lowercase(Locale.ROOT) != targetLower && list.size >= 2 }
+        songsByArtist
+            .filter { (name, songs) -> name.normalizedLocalNameKey() != targetLower && songs.size >= 2 }
             .map { (name, songs) ->
-                val lower = name.lowercase(Locale.ROOT)
+                val lower = name.normalizedLocalNameKey()
                 val p = profiles[lower]
                 var score = minOf(songs.size, 8) * 1.0
                 if (lower in collabPartners) score += 40.0

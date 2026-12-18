@@ -18,6 +18,8 @@ import com.music.bitchord.auth.adjacentProfile
 import com.music.bitchord.data.AppUpdateChecker
 import com.music.bitchord.data.LocalMediaRepository
 import com.music.bitchord.data.LocalMusicHomeRepository
+import com.music.bitchord.data.groupByNormalizedLocalName
+import com.music.bitchord.data.normalizedLocalNameKey
 import com.music.bitchord.data.LocalDailyMixStore
 import com.music.bitchord.data.LocalFavoritesStore
 import com.music.bitchord.data.LikeState
@@ -181,13 +183,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     ): List<Song> {
         val allLocal = preloaded ?: LocalMediaRepository.getLocalMusic(getApplication())
         val stats = runCatching { ListeningStats.allTrackEntriesSnapshot() }.getOrElse { emptyMap() }
+        val artistKey = artistName.normalizedLocalNameKey()
         return allLocal
             .filter { song ->
-                LocalDailyMixStore.leadArtistOf(song.artist).equals(artistName, ignoreCase = true) ||
+                LocalDailyMixStore.leadArtistOf(song.artist).normalizedLocalNameKey() == artistKey ||
                     com.music.bitchord.data.LocalSmartEngine.allArtistCreditsOf(song).any { credit ->
-                        credit.equals(artistName, ignoreCase = true)
+                        credit.normalizedLocalNameKey() == artistKey
                     } ||
-                    song.artist.equals(artistName, ignoreCase = true)
+                    song.artist.normalizedLocalNameKey() == artistKey
             }
             .sortedWith(
                 compareByDescending<Song> { stats[it.videoId]?.plays ?: 0 }
@@ -202,17 +205,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         preloaded: List<Song>? = null,
     ): List<Song> {
         val allLocal = preloaded ?: LocalMediaRepository.getLocalMusic(getApplication())
+        val albumKey = albumName.normalizedLocalNameKey()
         return allLocal
-            .filter { it.albumName.equals(albumName, ignoreCase = true) }
+            .filter { it.albumName?.normalizedLocalNameKey() == albumKey }
             .sortedWith(compareBy<Song> { it.trackNumber ?: Int.MAX_VALUE }.thenBy { it.title })
     }
 
     private fun localArtistAlbumShelf(songs: List<Song>): HomeShelf? {
-        val items = songs
-            .filter { !it.albumName.isNullOrBlank() }
-            .groupBy { it.albumName!! }
-            .entries
-            .sortedByDescending { it.value.size }
+        val items = groupByNormalizedLocalName(songs) { it.albumName }
+            .sortedByDescending { it.second.size }
             .map { (album, albumSongs) ->
                 ShelfItem(
                     title = album,
