@@ -70,8 +70,8 @@ jobs:
             || git remote set-url upstream "https://github.com/${UPSTREAM_REPO}.git"
           git fetch upstream --tags --prune --force
 
-          if [ -n "${{ inputs.upstream_ref }}" ]; then
-            TARGET_REF="${{ inputs.upstream_ref }}"
+          if [ -n "$INPUT_UPSTREAM_REF" ]; then
+            TARGET_REF="$INPUT_UPSTREAM_REF"
           else
             TARGET_REF="$RELEASE_TAG"
             if [ -z "$TARGET_REF" ]; then
@@ -98,7 +98,7 @@ jobs:
           echo "Target Upstream Ref: $TARGET_REF ($UPSTREAM_SHA)"
           echo "target_ref=$TARGET_REF" >> "$GITHUB_OUTPUT"
 
-          if [ "${{ github.event_name }}" = "push" ]; then
+          if [ "$EVENT_NAME" = "push" ]; then
             RELEASE_TAG="${TARGET_REF}.${GITHUB_RUN_NUMBER}"
             echo "should_sync=false" >> "$GITHUB_OUTPUT"
             echo "should_build=true" >> "$GITHUB_OUTPUT"
@@ -106,7 +106,7 @@ jobs:
             RELEASE_TAG="$TARGET_REF"
             if git merge-base --is-ancestor "$UPSTREAM_SHA" HEAD; then
               echo "should_sync=false" >> "$GITHUB_OUTPUT"
-              if [ "${{ inputs.force_build }}" = "true" ]; then
+              if [ "$INPUT_FORCE_BUILD" = "true" ]; then
                 echo "Already synced with $TARGET_REF; force_build requested."
                 echo "should_build=true" >> "$GITHUB_OUTPUT"
               else
@@ -122,6 +122,9 @@ jobs:
           echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_UPSTREAM_REF: ${{ inputs.upstream_ref }}
+          INPUT_FORCE_BUILD: ${{ inputs.force_build }}
+          EVENT_NAME: ${{ github.event_name }}
 
       # -------------------------------------------------------------
       # 2. SMART UPSTREAM MERGE ON STAGING BRANCH
@@ -130,7 +133,6 @@ jobs:
         id: sync
         if: steps.fetch-upstream.outputs.should_sync == 'true'
         run: |
-          TARGET_REF="${{ steps.fetch-upstream.outputs.target_ref }}"
           TEMP_SYNC_BRANCH="sync-staging-${GITHUB_RUN_ID}"
 
           git checkout -b "$TEMP_SYNC_BRANCH" bitchord-local
@@ -141,10 +143,11 @@ jobs:
 
           if [ "$rc" -eq 2 ]; then
             echo "conflict_detected=true" >> "$GITHUB_OUTPUT"
+            OUTPUT_DELIMITER="EOF_${GITHUB_RUN_ID}"
             {
-              echo "conflict_files<<EOF"
+              echo "conflict_files<<${OUTPUT_DELIMITER}"
               cat /tmp/sync-conflicts.txt
-              echo "EOF"
+              echo "$OUTPUT_DELIMITER"
             } >> "$GITHUB_OUTPUT"
             git checkout bitchord-local
             git branch -D "$TEMP_SYNC_BRANCH" || true
@@ -156,37 +159,14 @@ jobs:
           fi
 
           echo "conflict_detected=false" >> "$GITHUB_OUTPUT"
+        env:
+          TARGET_REF: ${{ steps.fetch-upstream.outputs.target_ref }}
 
       - name: Handle Upstream Conflict
         if: failure() && steps.sync.outputs.conflict_detected == 'true'
         run: |
-          TARGET="${{ steps.fetch-upstream.outputs.target_ref }}"
           ISSUE_TITLE="Upstream Sync Conflict: ${TARGET}"
-          BODY=$(cat <<EOF
-          ### Upstream Sync Conflict Detected
-
-          Automated smart sync encountered conflicts in shared files against upstream \`${TARGET}\` that require manual review so BitChord Local hooks are preserved safely.
-
-          **Unresolved files:**
-          \`\`\`text
-          ${{ steps.sync.outputs.conflict_files }}
-          \`\`\`
-
-          **Next Steps:**
-          1. Fetch upstream and merge locally on \`bitchord-local\`:
-             \`\`\`bash
-             git fetch upstream --tags
-             git checkout bitchord-local
-             git merge ${TARGET}
-             \`\`\`
-          2. Resolve the listed files keeping BitChord Local features, then run:
-             \`\`\`bash
-             bash .github/scripts/smart-sync.sh --verify-invariants
-             git commit
-             git push origin bitchord-local
-             \`\`\`
-          EOF
-          )
+          printf -v BODY '### Upstream Sync Conflict Detected\n\nAutomated smart sync encountered conflicts in shared files against upstream `%s` that require manual review so BitChord Local hooks are preserved safely.\n\n**Unresolved files:**\n```text\n%s\n```\n\n**Next Steps:**\n1. Fetch upstream and merge locally on `bitchord-local`:\n   ```bash\n   git fetch upstream --tags\n   git checkout bitchord-local\n   git merge %s\n   ```\n2. Resolve the listed files keeping BitChord Local features, then run:\n   ```bash\n   bash .github/scripts/smart-sync.sh --verify-invariants\n   git commit\n   git push origin bitchord-local\n   ```' "$TARGET" "$CONFLICT_FILES" "$TARGET"
 
           EXISTING_ISSUE=$(gh issue list --search "\"${ISSUE_TITLE}\" in:title" --state open --json number -q '.[0].number')
           if [ -z "$EXISTING_ISSUE" ]; then
@@ -199,6 +179,8 @@ jobs:
           fi
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET: ${{ steps.fetch-upstream.outputs.target_ref }}
+          CONFLICT_FILES: ${{ steps.sync.outputs.conflict_files }}
 
       # -------------------------------------------------------------
       # 3. INVARIANT CHECK, UNIT TESTS & RELEASE BUILD
@@ -225,28 +207,29 @@ jobs:
       - name: Setup Keystore & local.properties
         if: steps.fetch-upstream.outputs.should_build == 'true'
         run: |
-          KEYSTORE_CONTENT="${{ secrets.RELEASE_KEYSTORE_BASE64 || secrets.KEYSTORE_BASE64 }}"
+          KEYSTORE_CONTENT="$RELEASE_KEYSTORE_BASE64"
           if [ -z "$KEYSTORE_CONTENT" ]; then
             echo "ERROR: Keystore secret is missing!" >&2
             exit 1
           fi
-          echo "$KEYSTORE_CONTENT" | base64 -d > bitchord-release.jks
+          printf '%s' "$KEYSTORE_CONTENT" | base64 -d > bitchord-release.jks
 
-          cat <<EOF > keystore.properties
-          storeFile=bitchord-release.jks
-          storePassword=${{ secrets.KEYSTORE_PASSWORD }}
-          keyAlias=${{ secrets.KEY_ALIAS }}
-          keyPassword=${{ secrets.KEY_PASSWORD }}
-          EOF
+          printf 'storeFile=bitchord-release.jks\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \
+            "$KEYSTORE_PASSWORD" "$KEY_ALIAS" "$KEY_PASSWORD" > keystore.properties
 
-          cat <<EOF > local.properties
-          LASTFM_API_KEY=${{ secrets.LASTFM_API_KEY }}
-          LASTFM_SECRET=${{ secrets.LASTFM_SECRET }}
-          LISTEN_TOGETHER_SERVER=${{ secrets.LISTEN_TOGETHER_SERVER }}
-          ADDON_AUTH_SERVER=${{ secrets.ADDON_AUTH_SERVER }}
-          EOF
+          printf 'LASTFM_API_KEY=%s\nLASTFM_SECRET=%s\nLISTEN_TOGETHER_SERVER=%s\nADDON_AUTH_SERVER=%s\n' \
+            "$LASTFM_API_KEY" "$LASTFM_SECRET" "$LISTEN_TOGETHER_SERVER" "$ADDON_AUTH_SERVER" > local.properties
 
           chmod +x gradlew
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 || secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
+          LASTFM_SECRET: ${{ secrets.LASTFM_SECRET }}
+          LISTEN_TOGETHER_SERVER: ${{ secrets.LISTEN_TOGETHER_SERVER }}
+          ADDON_AUTH_SERVER: ${{ secrets.ADDON_AUTH_SERVER }}
 
       - name: Run Unit Tests
         if: steps.fetch-upstream.outputs.should_build == 'true'
@@ -268,8 +251,7 @@ jobs:
             exit 1
           fi
           HOTFIX_OFFSET=0
-          if [ "${{ github.event_name }}" = "push" ]; then
-            RELEASE_TAG="${{ steps.fetch-upstream.outputs.release_tag }}"
+          if [ "$EVENT_NAME" = "push" ]; then
             VERSION_ARGS+=("-PbitchordVersionName=${RELEASE_TAG#v}")
             HOTFIX_OFFSET=$((GITHUB_RUN_NUMBER % 10000))
           fi
@@ -284,12 +266,13 @@ jobs:
             -x test \
             -x lint \
             -x lintVitalProdRelease
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ steps.fetch-upstream.outputs.release_tag }}
 
       - name: Collect APKs & Generate Release Notes
         if: steps.fetch-upstream.outputs.should_build == 'true'
         run: |
-          TARGET_TAG="${{ steps.fetch-upstream.outputs.target_ref }}"
-          RELEASE_TAG="${{ steps.fetch-upstream.outputs.release_tag }}"
           mkdir -p dist
 
           ARM64_APK=$(find app/build/outputs/apk/prod/release/ -name "*arm64-v8a*.apk" | head -n 1)
@@ -329,6 +312,9 @@ jobs:
               git log -n 10 --pretty=format:"- %h %s"
             fi
           } > /tmp/release-notes.md
+        env:
+          TARGET_TAG: ${{ steps.fetch-upstream.outputs.target_ref }}
+          RELEASE_TAG: ${{ steps.fetch-upstream.outputs.release_tag }}
 
       # -------------------------------------------------------------
       # 4. PUSH ONLY bitchord-local & PUBLISH RELEASE
@@ -336,7 +322,6 @@ jobs:
       - name: Push Updated bitchord-local & Tag
         if: steps.fetch-upstream.outputs.should_sync == 'true'
         run: |
-          TARGET_TAG="${{ steps.fetch-upstream.outputs.target_ref }}"
           TEMP_SYNC_BRANCH="sync-staging-${GITHUB_RUN_ID}"
 
           git checkout bitchord-local
@@ -348,6 +333,8 @@ jobs:
             git tag -a "$TARGET_TAG" -m "Automated build synced with upstream ${TARGET_TAG}"
             git push origin "$TARGET_TAG"
           fi
+        env:
+          TARGET_TAG: ${{ steps.fetch-upstream.outputs.target_ref }}
 
       - name: Publish GitHub Release
         if: steps.fetch-upstream.outputs.should_build == 'true'
