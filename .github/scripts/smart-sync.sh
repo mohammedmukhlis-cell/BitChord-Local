@@ -29,6 +29,7 @@ verify_invariants() {
   # 1. Gradle flavor identity & ABI splits
   check_contains "app/build.gradle.kts" 'applicationId = "com.music.bitchord.local"' "prod applicationId" || failed=1
   check_contains "app/build.gradle.kts" 'resValue("string", "app_name", "BitChord Local")' "prod app_name" || failed=1
+  check_contains "app/build.gradle.kts" 'BitChord-Local-' "prod UPDATE_APK_PREFIX" || failed=1
   check_contains "app/build.gradle.kts" 'isUniversalApk = true' "universal APK split" || failed=1
 
   # 2. Fork-owned offline/local engines
@@ -58,6 +59,7 @@ verify_invariants() {
   check_contains "app/src/main/java/com/music/bitchord/data/LocalMediaRepository.kt" "genreOf" "LocalMediaRepository genre lookup" || failed=1
   check_contains "app/src/main/java/com/music/bitchord/ui/MainViewModel.kt" "local:artist:" "MainViewModel offline artist page routing" || failed=1
   check_contains "app/src/main/java/com/music/bitchord/ui/MainViewModel.kt" "SearchSource.LIBRARY" "MainViewModel local search default" || failed=1
+  check_contains "app/src/main/java/com/music/bitchord/data/AppUpdateChecker.kt" "mohammedmukhlis-cell/BitChord-Local" "AppUpdateChecker fork release repo" || failed=1
 
   if [ "$failed" -ne 0 ]; then
     echo "BitChord Local invariant verification FAILED." >&2
@@ -141,6 +143,7 @@ prod_replacement = (
     f'{inner_indent}// BitChord Local installs as a separate app alongside official BitChord.\n'
     f'{inner_indent}applicationId = "com.music.bitchord.local"\n'
     f'{inner_indent}resValue("string", "app_name", "BitChord Local")\n'
+    f'{inner_indent}buildConfigField("String", "UPDATE_APK_PREFIX", "\\"BitChord-Local-\\"")\n'
     f'{indent}}}'
 )
 text = text[:prod_span[0]] + prod_replacement + text[prod_span[2] + 1:]

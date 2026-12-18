@@ -2,8 +2,8 @@ name: Upstream Sync & Android Release
 
 on:
   schedule:
-    # Run weekly every Monday at 04:00 UTC
-    - cron: '0 4 * * 1'
+    # Run daily at 04:00 UTC to pick up upstream releases promptly
+    - cron: '0 4 * * *'
   workflow_dispatch:
     inputs:
       upstream_ref:
@@ -51,14 +51,29 @@ jobs:
       - name: Add Upstream Remote & Fetch
         id: fetch-upstream
         run: |
-          git remote add upstream https://github.com/kushagrasinghx/BitChord.git 2>/dev/null \
-            || git remote set-url upstream https://github.com/kushagrasinghx/BitChord.git
+          TEAM_TAG=$(gh release view -R TeamBitChord/BitChord --json tagName -q .tagName 2>/dev/null || true)
+          KUSH_TAG=$(gh release view -R kushagrasinghx/BitChord --json tagName -q .tagName 2>/dev/null || true)
+          UPSTREAM_REPO="kushagrasinghx/BitChord"
+          RELEASE_TAG="$KUSH_TAG"
+          if [ -n "$TEAM_TAG" ] && [ -n "$KUSH_TAG" ]; then
+            HIGHEST=$(printf '%s\n%s\n' "$TEAM_TAG" "$KUSH_TAG" | sort -V | tail -n 1)
+            if [ "$HIGHEST" = "$TEAM_TAG" ]; then
+              UPSTREAM_REPO="TeamBitChord/BitChord"
+              RELEASE_TAG="$TEAM_TAG"
+            fi
+          elif [ -n "$TEAM_TAG" ]; then
+            UPSTREAM_REPO="TeamBitChord/BitChord"
+            RELEASE_TAG="$TEAM_TAG"
+          fi
+
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git" 2>/dev/null \
+            || git remote set-url upstream "https://github.com/${UPSTREAM_REPO}.git"
           git fetch upstream --tags --prune
 
           if [ -n "${{ inputs.upstream_ref }}" ]; then
             TARGET_REF="${{ inputs.upstream_ref }}"
           else
-            TARGET_REF=$(gh release view -R kushagrasinghx/BitChord --json tagName -q .tagName 2>/dev/null || true)
+            TARGET_REF="$RELEASE_TAG"
             if [ -z "$TARGET_REF" ]; then
               TARGET_REF=$(git describe --tags "$(git rev-list --tags --max-count=1 upstream/main)")
             fi

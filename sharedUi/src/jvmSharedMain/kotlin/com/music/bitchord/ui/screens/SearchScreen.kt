@@ -279,6 +279,7 @@ fun SearchScreen(
                     onSongSwipe = onSongSwipe,
                     isBlocked = if (searchingAddons) isBlocked else { _ -> false },
                     onBlockedSongClick = onBlockedSongClick,
+                    onBrowseClick = onBrowseClick,
                 )
                 suggesting -> {
                     searchSuggestions(
@@ -447,6 +448,7 @@ private fun LazyListScope.librarySearchResults(
     onSongSwipe: (Song) -> Unit,
     isBlocked: (Song) -> Boolean,
     onBlockedSongClick: (Song) -> Unit,
+    onBrowseClick: ((BrowseItem) -> Unit)? = null,
 ) {
     when (results) {
         null -> if (addons && query.isEmpty() && addonHistory.isNotEmpty()) {
@@ -470,6 +472,103 @@ private fun LazyListScope.librarySearchResults(
             }
         } else {
             val tracks = results.data
+            if (!addons && query.isNotBlank() && onBrowseClick != null) {
+                val matchingArtists = tracks
+                    .groupBy { song ->
+                        song.artistId
+                            ?.takeIf { it.startsWith("local:artist:") }
+                            ?.removePrefix("local:artist:")
+                            ?: song.artist.substringBefore(",").substringBefore(" feat.").trim()
+                    }
+                    .entries
+                    .filter { (artist, _) -> artist.isNotBlank() && artist.contains(query, ignoreCase = true) }
+                    .sortedByDescending { it.value.size }
+                    .take(5)
+                    .map { (artist, songs) ->
+                        BrowseItem(
+                            browseId = "local:artist:$artist",
+                            title = artist,
+                            subtitle = "Local artist • ${songs.size} ${if (songs.size == 1) "track" else "tracks"}",
+                            thumbnailUrl = songs.firstOrNull { !it.thumbnailUrl.isNullOrBlank() }?.thumbnailUrl,
+                            type = BrowseType.ARTIST,
+                        )
+                    }
+
+                val matchingAlbums = tracks
+                    .filter { !it.albumName.isNullOrBlank() && it.albumName!!.contains(query, ignoreCase = true) }
+                    .groupBy { it.albumName!! }
+                    .entries
+                    .sortedByDescending { it.value.size }
+                    .take(5)
+                    .map { (album, songs) ->
+                        val firstSong = songs.first()
+                        val leadArtist = firstSong.artistId
+                            ?.takeIf { it.startsWith("local:artist:") }
+                            ?.removePrefix("local:artist:")
+                            ?: firstSong.artist
+                        BrowseItem(
+                            browseId = firstSong.albumId?.takeIf { it.startsWith("local:album:") } ?: "local:album:$album",
+                            title = album,
+                            subtitle = "$leadArtist • ${songs.size} ${if (songs.size == 1) "track" else "tracks"}",
+                            thumbnailUrl = songs.firstOrNull { !it.thumbnailUrl.isNullOrBlank() }?.thumbnailUrl,
+                            type = BrowseType.ALBUM,
+                        )
+                    }
+
+                if (matchingArtists.isNotEmpty()) {
+                    item(key = "library-section:artists") {
+                        Text(
+                            text = "Artists",
+                            modifier = Modifier.padding(start = PAGE_GUTTER, end = PAGE_GUTTER, top = 16.dp, bottom = 6.dp),
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                    itemsIndexed(matchingArtists, key = { idx, item -> "lib_artist_${item.browseId}_$idx" }) { idx, item ->
+                        BrowseRow(item = item, onClick = { onBrowseClick(item) })
+                        if (idx < matchingArtists.lastIndex) {
+                            HorizontalDivider(
+                                modifier = Modifier.padding(start = ROW_DIVIDER_INSET),
+                                thickness = 0.5.dp,
+                                color = MaterialTheme.colorScheme.outline,
+                            )
+                        }
+                    }
+                }
+
+                if (matchingAlbums.isNotEmpty()) {
+                    item(key = "library-section:albums") {
+                        Text(
+                            text = "Albums",
+                            modifier = Modifier.padding(start = PAGE_GUTTER, end = PAGE_GUTTER, top = 16.dp, bottom = 6.dp),
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                    itemsIndexed(matchingAlbums, key = { idx, item -> "lib_album_${item.browseId}_$idx" }) { idx, item ->
+                        BrowseRow(item = item, onClick = { onBrowseClick(item) })
+                        if (idx < matchingAlbums.lastIndex) {
+                            HorizontalDivider(
+                                modifier = Modifier.padding(start = ROW_DIVIDER_INSET),
+                                thickness = 0.5.dp,
+                                color = MaterialTheme.colorScheme.outline,
+                            )
+                        }
+                    }
+                }
+
+                if (matchingArtists.isNotEmpty() || matchingAlbums.isNotEmpty()) {
+                    item(key = "library-section:songs") {
+                        Text(
+                            text = "Songs",
+                            modifier = Modifier.padding(start = PAGE_GUTTER, end = PAGE_GUTTER, top = 16.dp, bottom = 6.dp),
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                }
+            }
+
             val isCurrentRow = playingRowMatcher(tracks, currentSong)
             itemsIndexed(tracks, key = { index, song -> "${if (addons) "addon" else "library"}_${song.videoId}_$index" }) { index, song ->
                 val blocked = isBlocked(song)
