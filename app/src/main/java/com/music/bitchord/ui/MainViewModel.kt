@@ -7,6 +7,7 @@ import android.os.Looper
 import android.provider.MediaStore
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.music.bitchord.BitChordApplication
 import com.music.bitchord.R
 import com.music.bitchord.auth.AuthStore
 import com.music.bitchord.auth.SignedIn
@@ -2202,8 +2203,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         // out: it has its own skeleton at the head of the page rather than the
         // one at the tail.
         _homePendingShelves.value = 1 + YtMusicRepository.HOME_SUPPLEMENT_BROWSE_IDS.size
-        loadTopPicks(identity, rebuild = false)
         viewModelScope.launch {
+            getApplication<BitChordApplication>().awaitBackgroundInit()
+            loadTopPicks(identity, rebuild = false)
             launch {
                 try {
                     YtMusicRepository.home()
@@ -2779,16 +2781,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         SearchHistory.recordAddonQuery(q)
         addonSearchJob?.cancel()
         _searchScrollReset.value += 1
-        // Every enabled addon, including ones the connection's quality setting
-        // skips for playback: their rows are still worth seeing, and the
-        // search page dims them and says why on a tap — see `isBlocked` there.
-        val addons = SourceRegistry.active().filterIsInstance<AddonSource>()
-        if (addons.isEmpty()) {
-            _addonResults.value = UiState.Error(text(R.string.search_addons_none))
-            return
-        }
         _addonResults.value = UiState.Loading
         addonSearchJob = viewModelScope.launch {
+            getApplication<BitChordApplication>().awaitBackgroundInit()
+            // Every enabled addon, including ones the connection's quality setting
+            // skips for playback: their rows are still worth seeing, and the
+            // search page dims them and says why on a tap — see `isBlocked` there.
+            val addons = SourceRegistry.active().filterIsInstance<AddonSource>()
+            if (addons.isEmpty()) {
+                _addonResults.value = UiState.Error(text(R.string.search_addons_none))
+                return@launch
+            }
             val perAddon = coroutineScope {
                 addons.map { addon ->
                     async {
@@ -2931,6 +2934,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private fun startSearchPipeline() = viewModelScope.launch {
         searchRequests
             .collectLatest { request ->
+                getApplication<BitChordApplication>().awaitBackgroundInit()
                 val key = cacheKey(request.query, request.filter)
                 // Something to look at immediately: the exact answer if this
                 // query has been run before, otherwise the closest earlier
@@ -3029,6 +3033,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         suggestRequests
             .debounce(SUGGEST_DEBOUNCE_MS)
             .collectLatest { input ->
+                getApplication<BitChordApplication>().awaitBackgroundInit()
                 if (!stillWanted(input)) return@collectLatest
                 val fetched = YtMusicRepository.searchSuggestions(input).getOrNull()
                     ?: return@collectLatest
@@ -3049,6 +3054,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         suggestRequests
             .debounce(TYPEAHEAD_MEDIA_DEBOUNCE_MS)
             .collectLatest { input ->
+                getApplication<BitChordApplication>().awaitBackgroundInit()
                 if (input.isBlank()) {
                     _typeaheadResults.value = emptyList()
                     return@collectLatest

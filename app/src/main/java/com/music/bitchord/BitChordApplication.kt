@@ -47,11 +47,16 @@ import com.music.bitchord.download.Downloads
 import com.music.bitchord.download.PlaylistSync
 import androidx.work.Configuration
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlin.concurrent.thread
 
 class BitChordApplication : Application(), SingletonImageLoader.Factory, Configuration.Provider {
+
+    private val backgroundInitReady = CompletableDeferred<Unit>()
+
+    suspend fun awaitBackgroundInit() = backgroundInitReady.await()
 
     init {
         // SLF4J (through Ktor) has no provider here and says so on System.err, which
@@ -123,17 +128,23 @@ class BitChordApplication : Application(), SingletonImageLoader.Factory, Configu
         // opens at startup — SourceRegistry's encrypted store most of all.
         // Started only once [AuthStore] exists, because both encrypted stores
         // share one keystore master key and a first launch must not have two
-        // threads racing to create it. Joined before onCreate returns, so
-        // nothing that runs after startup can see any of them half open.
-        val backgroundInit = thread(name = "startup-init") {
-            SourceRegistry.init(this)
-            AndroidStreamHooks.initInnerTubeX(this)
-            // Its own directory: canvas clips are looping video, not audio, and
-            // belong in a cache AudioCache's own limit and eviction policy were
-            // never sized for. See CanvasCache's doc for why this one exists at
-            // all — it is the fix for canvas clips re-fetching the same few
-            // seconds of video from the network on every loop.
-            CanvasCache.init(this)
+        // threads racing to create it. Callers that need the completed stores
+        // await [awaitBackgroundInit] rather than blocking startup.
+        thread(name = "startup-init") {
+            try {
+                SourceRegistry.init(this)
+                AndroidStreamHooks.initInnerTubeX(this)
+                // Its own directory: canvas clips are looping video, not audio, and
+                // belong in a cache AudioCache's own limit and eviction policy were
+                // never sized for. See CanvasCache's doc for why this one exists at
+                // all — it is the fix for canvas clips re-fetching the same few
+                // seconds of video from the network on every loop.
+                CanvasCache.init(this)
+                backgroundInitReady.complete(Unit)
+            } catch (failure: Throwable) {
+                backgroundInitReady.completeExceptionally(failure)
+                throw failure
+            }
         }
         // Migration-safe: an old single cookie becomes the first encrypted
         // session, while newer installs restore the profile the listener chose.
@@ -241,8 +252,7 @@ class BitChordApplication : Application(), SingletonImageLoader.Factory, Configu
         // The public "apps open right now" count; see Presence.
         com.music.bitchord.data.presence.AndroidPresence.install(this)
         // SourceRegistry, InnerTube hooks, and CanvasCache initialize asynchronously
-        // on startup-init thread without blocking the main thread during app launch.
-        // backgroundInit.join() removed for <120ms cold-start performance.
+        // on startup-init thread. Callers that need them await [awaitBackgroundInit].
         // Offline packages no record points at are reclaimed away from the
         // startup path: a save interrupted by process death, or a re-download
         // whose directory moved, leaves the whole package — segments, lyrics

@@ -2142,6 +2142,9 @@ private fun BitChordApp(
         // branches that only push a page are a beat away from a tap on one of
         // its rows, and half-serving a request would spend it.
         val session = controller ?: return@LaunchedEffect
+        if (request !is LinkRequest.Resume && request !is LinkRequest.LocalFile) {
+            (context.applicationContext as BitChordApplication).awaitBackgroundInit()
+        }
         when (request) {
             is LinkRequest.Track -> {
                 val song = YtMusicRepository.trackLinks(request.videoId).getOrNull()
