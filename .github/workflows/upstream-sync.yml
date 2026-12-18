@@ -68,7 +68,7 @@ jobs:
 
           git remote add upstream "https://github.com/${UPSTREAM_REPO}.git" 2>/dev/null \
             || git remote set-url upstream "https://github.com/${UPSTREAM_REPO}.git"
-          git fetch upstream --tags --prune
+          git fetch upstream --tags --prune --force
 
           if [ -n "${{ inputs.upstream_ref }}" ]; then
             TARGET_REF="${{ inputs.upstream_ref }}"
