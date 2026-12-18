@@ -14,7 +14,7 @@ class LocalNameGroupingTest {
 
         assertEquals(listOf("Hip-hop", "Other"), groups.map { it.first })
         assertEquals(
-            listOf(listOf("Hip-Hop", "HIP-HOP", "Hip-hop", "Hip-hop"), listOf("Other")),
+            listOf(listOf("Hip-Hop", " HIP-HOP ", "Hip-hop", " Hip-hop "), listOf("Other")),
             groups.map { it.second },
         )
     }
