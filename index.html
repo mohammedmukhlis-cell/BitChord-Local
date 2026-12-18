@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BitChord Local — Offline-First Audiophile Music Player</title>
+  <meta name="description" content="BitChord Local is a GPLv3 open-source, offline-first Android companion fork of BitChord featuring Speed Dial, on-device tempo/key intelligence, and bit-perfect DAC playback." />
+  <style>
+    :root {
+      --bg: #0b0b0f;
+      --card: rgba(255, 255, 255, 0.04);
+      --border: rgba(255, 255, 255, 0.1);
+      --text: #f5f5f7;
+      --muted: #a1a1aa;
+      --accent: #fa2d48;
+      --accent-soft: rgba(250, 45, 72, 0.14);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, sans-serif;
+      background: radial-gradient(circle at 18% 0%, rgba(250, 45, 72, 0.12), transparent 42%), var(--bg);
+      color: var(--text);
+      line-height: 1.65;
+    }
+    .wrap {
+      max-width: 860px;
+      margin: 0 auto;
+      padding: 48px 20px 64px;
+    }
+    .badge {
+      display: inline-block;
+      padding: 5px 12px;
+      border-radius: 999px;
+      background: var(--accent-soft);
+      color: #ff6b7d;
+      font-size: 0.85rem;
+      font-weight: 600;
+      letter-spacing: 0.02em;
+    }
+    h1 {
+      margin: 14px 0 10px;
+      font-size: clamp(2rem, 5vw, 2.8rem);
+      line-height: 1.15;
+      letter-spacing: -0.02em;
+    }
+    .lead {
+      color: var(--muted);
+      font-size: 1.08rem;
+      max-width: 680px;
+      margin-bottom: 24px;
+    }
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-bottom: 36px;
+    }
+    .btn {
+      display: inline-block;
+      padding: 11px 18px;
+      border-radius: 12px;
+      text-decoration: none;
+      font-weight: 600;
+      font-size: 0.95rem;
+      border: 1px solid var(--border);
+      color: var(--text);
+      background: var(--card);
+    }
+    .btn.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+      gap: 16px;
+      margin-bottom: 36px;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 20px;
+    }
+    .card h2 {
+      margin: 0 0 8px;
+      font-size: 1.05rem;
+    }
+    .card p {
+      margin: 0;
+      color: var(--muted);
+      font-size: 0.94rem;
+    }
+    footer {
+      border-top: 1px solid var(--border);
+      padding-top: 22px;
+      color: var(--muted);
+      font-size: 0.9rem;
+    }
+    footer a {
+      color: var(--text);
+      text-decoration: none;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.25);
+    }
+    .links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 16px;
+      margin-bottom: 12px;
+    }
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <span class="badge">Open Source · GPLv3 · Local-Centric Fork</span>
+    <h1>BitChord Local</h1>
+    <p class="lead">
+      An offline-first, audiophile Android music player forked from BitChord. Designed to keep your local library, Speed Dial heavy rotation, on-device tempo and harmonic mood intelligence, and hardware DAC playback front and center—installed side-by-side as <code>com.music.bitchord.local</code>.
+    </p>
+
+    <div class="actions">
+      <a class="btn primary" href="https://github.com/mohammedmukhlis-cell/BitChord-Local/releases">Download Releases</a>
+      <a class="btn" href="https://github.com/mohammedmukhlis-cell/BitChord-Local">GitHub Source</a>
+      <a class="btn" href="https://github.com/mohammedmukhlis-cell/BitChord-Local/issues">Report an Issue</a>
+      <a class="btn" href="https://discord.com/users/1045957674296156200">Discord</a>
+    </div>
+
+    <section class="grid" aria-label="Key Features">
+      <article class="card">
+        <h2>Local-First Home &amp; Speed Dial</h2>
+        <p>Home, Explore, Radio, Search, Artist, and Album views work offline directly from your device library—featuring a 3-row Speed Dial grid built from your heavy rotation and favorites.</p>
+      </article>
+      <article class="card">
+        <h2>Tempo, Key &amp; Vibe Intelligence</h2>
+        <p>Uses on-device BPM, harmonic key valence, vocal probability, and energy envelopes to sequence smooth mood queues, tempo collections, and similar library artists.</p>
+      </article>
+      <article class="card">
+        <h2>Bit-Perfect Audio &amp; AutoMix</h2>
+        <p>Supports direct 32-bit USB/analog DAC playback, DSP AutoMix crossfades with full local duration tracking, and sidecar <code>.lrc</code> lyrics.</p>
+      </article>
+      <article class="card">
+        <h2>Optional Private Drive Backup</h2>
+        <p>Optional JSON export or sandboxed Google Drive App Data backup for your settings, Replay listening history, local favorites, and offline playlists.</p>
+      </article>
+    </section>
+
+    <footer>
+      <div class="links">
+        <a href="privacy.html">Privacy Policy</a>
+        <a href="terms.html">Terms of Service</a>
+        <a href="https://github.com/kushagrasinghx/BitChord">Original BitChord by Kushagra Singh</a>
+      </div>
+      <p>Maintained by Mukhlis. Built on upstream <a href="https://github.com/kushagrasinghx/BitChord">BitChord</a> by Kushagra Singh under the GNU GPLv3 license.</p>
+    </footer>
+  </main>
+</body>
+</html>

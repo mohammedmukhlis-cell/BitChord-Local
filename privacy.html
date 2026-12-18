@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Privacy Policy — BitChord Local</title>
+  <style>
+    :root {
+      --bg: #0b0b0f;
+      --card: rgba(255, 255, 255, 0.04);
+      --border: rgba(255, 255, 255, 0.1);
+      --text: #f5f5f7;
+      --muted: #a1a1aa;
+      --link: #ff6b7d;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.7;
+    }
+    .wrap {
+      max-width: 780px;
+      margin: 0 auto;
+      padding: 44px 20px 64px;
+    }
+    a { color: var(--link); }
+    .nav { margin-bottom: 24px; font-size: 0.92rem; }
+    h1 { margin: 0 0 8px; font-size: 2rem; }
+    .updated { color: var(--muted); font-size: 0.9rem; margin-bottom: 28px; }
+    section {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 20px 22px;
+      margin-bottom: 16px;
+    }
+    h2 { margin: 0 0 8px; font-size: 1.12rem; }
+    p, li { color: #d4d4d8; font-size: 0.96rem; }
+    ul { margin: 8px 0 0 18px; padding: 0; }
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <nav class="nav"><a href="index.html">← Back to BitChord Local</a> · <a href="terms.html">Terms of Service</a></nav>
+    <h1>Privacy Policy</h1>
+    <p class="updated">Effective Date: December 18, 2026 · Application ID: <code>com.music.bitchord.local</code></p>
+
+    <section>
+      <h2>1. Overview &amp; Local-First Design</h2>
+      <p>BitChord Local is a free, open-source Android music player designed to operate offline-first on your device. Your music files, listening history (Replay stats), local favorites, and offline playlists stay stored locally on your phone unless you explicitly enable an optional backup or third-party integration.</p>
+    </section>
+
+    <section>
+      <h2>2. Google Drive Backup (<code>drive.appdata</code> Scope)</h2>
+      <p>If you choose to enable Google Drive Backup in <strong>Settings → Backup and Restore</strong>, BitChord Local requests permission only for the restricted Google Drive App Data scope:</p>
+      <ul>
+        <li><strong>Scope requested:</strong> <code>https://www.googleapis.com/auth/drive.appdata</code></li>
+        <li><strong>What it accesses:</strong> Strictly a hidden, application-specific folder in your Google Drive created by BitChord Local for storing and restoring your backup file.</li>
+        <li><strong>What it never accesses:</strong> BitChord Local cannot read, view, modify, or delete any of your personal Google Drive documents, Google Photos, contacts, or emails.</li>
+        <li><strong>What is included in backups:</strong> App preferences (credentials and tokens are excluded), on-device listening statistics (Replay), local favorites, and offline playlist definitions. Audio files and cached media are never uploaded.</li>
+      </ul>
+    </section>
+
+    <section>
+      <h2>3. Google API Services User Data Policy</h2>
+      <p>BitChord Local’s use and transfer to any other app of information received from Google APIs strictly adheres to the <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>, including the Limited Use requirements. Your Google account data and backup files are never sold, shared with third parties, or used for advertising, profiling, or analytics.</p>
+    </section>
+
+    <section>
+      <h2>4. Analytics, Ads &amp; Third-Party Services</h2>
+      <p>BitChord Local contains no advertising SDKs and no tracking analytics. Optional features you explicitly configure—such as self-hosted addons, WebDAV/SMB shares, Last.fm/ListenBrainz scrobbling, Discord Rich Presence, or YouTube Music sign-in—communicate directly only with the service endpoints you choose to use.</p>
+    </section>
+
+    <section>
+      <h2>5. Revoking Access &amp; Deleting Backups</h2>
+      <p>You can disconnect Google Drive inside <strong>BitChord Local → Settings → Backup and Restore</strong> at any time, delete BitChord Local’s hidden app data from Google Drive’s <em>Settings → Manage Apps</em> menu, or revoke access at <a href="https://myaccount.google.com/permissions">myaccount.google.com/permissions</a>.</p>
+    </section>
+
+    <section>
+      <h2>6. Contact</h2>
+      <p>For privacy questions or support, contact the maintainer at <a href="mailto:mukimunyi@gmail.com">mukimunyi@gmail.com</a> or open an issue at <a href="https://github.com/mohammedmukhlis-cell/BitChord-Local/issues">github.com/mohammedmukhlis-cell/BitChord-Local/issues</a>.</p>
+    </section>
+  </main>
+</body>
+</html>
