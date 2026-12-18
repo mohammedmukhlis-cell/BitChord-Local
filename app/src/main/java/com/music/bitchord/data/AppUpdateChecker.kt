@@ -538,24 +538,22 @@ object AppUpdateChecker {
     internal fun isExpectedPackage(archivePackage: String?, ownPackage: String): Boolean =
         archivePackage != null && archivePackage == ownPackage
 
-    /** A version split into its numeric dotted parts and whether it carries a "-suffix" (e.g. "-beta2"). */
-    private data class ParsedVersion(val parts: List<Int>, val isPreRelease: Boolean)
+    /** A version split into its numeric dotted parts and optional suffix. */
+    private data class ParsedVersion(val parts: List<Int>, val suffix: String?)
 
     private fun parseVersion(raw: String): ParsedVersion {
         val dash = raw.indexOf('-')
         val base = if (dash >= 0) raw.substring(0, dash) else raw
-        return ParsedVersion(base.split(".").map { it.toIntOrNull() ?: 0 }, dash >= 0)
+        val suffix = if (dash >= 0) raw.substring(dash + 1) else null
+        return ParsedVersion(base.split(".").map { it.toIntOrNull() ?: 0 }, suffix)
     }
 
     /**
      * Numeric, dot-separated comparison — "1.10" outranks "1.9" — with one
-     * extra rule: a "-betaN" build (see the debug build type's
-     * `versionNameSuffix` in app/build.gradle.kts) is treated as older than a
-     * plain release of the same numbers, since the beta by definition predates
-     * the tag it was testing toward. Without this, a beta and the release it
-     * matches compare equal and testers never get nudged onto the real build.
+     * extra rule: "-local.N" hotfixes outrank the plain release they patch,
+     * while other suffixed builds (such as "-betaN") remain older than it.
      */
-    private fun isNewer(latest: String, current: String): Boolean {
+    internal fun isNewer(latest: String, current: String): Boolean {
         val l = parseVersion(latest)
         val c = parseVersion(current)
         for (i in 0 until maxOf(l.parts.size, c.parts.size)) {
@@ -563,6 +561,14 @@ object AppUpdateChecker {
             val b = c.parts.getOrElse(i) { 0 }
             if (a != b) return a > b
         }
-        return c.isPreRelease && !l.isPreRelease
+        val latestLocal = l.suffix?.startsWith("local.") == true
+        val currentLocal = c.suffix?.startsWith("local.") == true
+        if (latestLocal || currentLocal) {
+            if (latestLocal != currentLocal) return latestLocal
+            val latestNumber = l.suffix?.removePrefix("local.")?.toIntOrNull() ?: 0
+            val currentNumber = c.suffix?.removePrefix("local.")?.toIntOrNull() ?: 0
+            return latestNumber > currentNumber
+        }
+        return c.suffix != null && l.suffix == null
     }
 }

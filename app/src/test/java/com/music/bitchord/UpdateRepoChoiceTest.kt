@@ -59,6 +59,13 @@ class UpdateRepoChoiceTest {
     }
 
     @Test
+    fun `a local hotfix supersedes its base release`() {
+        assertEquals(true, AppUpdateChecker.isNewer("1.11.1-local.2", "1.11.1"))
+        assertEquals(false, AppUpdateChecker.isNewer("1.11.1", "1.11.1-local.2"))
+        assertEquals(true, AppUpdateChecker.isNewer("1.11.1-local.2", "1.11.1-local.1"))
+    }
+
+    @Test
     fun `neither repo answering offers nothing`() {
         assertNull(AppUpdateChecker.newest(listOf(null, null)))
     }
