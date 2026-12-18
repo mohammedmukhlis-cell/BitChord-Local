@@ -538,20 +538,19 @@ object AppUpdateChecker {
     internal fun isExpectedPackage(archivePackage: String?, ownPackage: String): Boolean =
         archivePackage != null && archivePackage == ownPackage
 
-    /** A version split into its numeric dotted parts and optional suffix. */
-    private data class ParsedVersion(val parts: List<Int>, val suffix: String?)
+    /** A version split into its numeric dotted parts and whether it is a pre-release. */
+    private data class ParsedVersion(val parts: List<Int>, val isPreRelease: Boolean)
 
     private fun parseVersion(raw: String): ParsedVersion {
         val dash = raw.indexOf('-')
         val base = if (dash >= 0) raw.substring(0, dash) else raw
-        val suffix = if (dash >= 0) raw.substring(dash + 1) else null
-        return ParsedVersion(base.split(".").map { it.toIntOrNull() ?: 0 }, suffix)
+        return ParsedVersion(base.split(".").map { it.toIntOrNull() ?: 0 }, dash >= 0)
     }
 
     /**
      * Numeric, dot-separated comparison — "1.10" outranks "1.9" — with one
-     * extra rule: "-local.N" hotfixes outrank the plain release they patch,
-     * while other suffixed builds (such as "-betaN") remain older than it.
+     * extra rule: a pre-release suffix is older than a plain release of the
+     * same number.
      */
     internal fun isNewer(latest: String, current: String): Boolean {
         val l = parseVersion(latest)
@@ -561,14 +560,6 @@ object AppUpdateChecker {
             val b = c.parts.getOrElse(i) { 0 }
             if (a != b) return a > b
         }
-        val latestLocal = l.suffix?.startsWith("local.") == true
-        val currentLocal = c.suffix?.startsWith("local.") == true
-        if (latestLocal || currentLocal) {
-            if (latestLocal != currentLocal) return latestLocal
-            val latestNumber = l.suffix?.removePrefix("local.")?.toIntOrNull() ?: 0
-            val currentNumber = c.suffix?.removePrefix("local.")?.toIntOrNull() ?: 0
-            return latestNumber > currentNumber
-        }
-        return c.suffix != null && l.suffix == null
+        return c.isPreRelease && !l.isPreRelease
     }
 }
