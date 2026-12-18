@@ -178,6 +178,14 @@ object LocalSmartEngine {
         }
     }
 
+    internal suspend fun buildArtistSonicProfiles(
+        context: Context,
+        allSongs: List<Song>,
+    ): Map<String, ArtistSonicProfile> = withContext(Dispatchers.IO) {
+        if (allSongs.isEmpty()) return@withContext emptyMap()
+        buildArtistProfiles(allSongs, analysisStore(context), System.currentTimeMillis())
+    }
+
     private fun effectiveFeaturesFor(
         song: Song,
         store: AnalysisStore,
@@ -310,6 +318,7 @@ object LocalSmartEngine {
         context: Context,
         mood: TopPickMood,
         limit: Int = 30,
+        artistProfiles: Map<String, ArtistSonicProfile>? = null,
     ): List<Song> = withContext(Dispatchers.IO) {
         val allSongs = LocalMediaRepository.getLocalMusic(context)
         if (allSongs.isEmpty() || limit <= 0) return@withContext emptyList()
@@ -318,11 +327,12 @@ object LocalSmartEngine {
         val likedIds = runCatching {
             LocalFavoritesStore.getLikedSongs(allSongs).mapTo(HashSet()) { it.videoId }
         }.getOrElse { emptySet() }
+        val titleArtistStats = NormalizedTrackLookup(stats.values, TrackEntry::title, TrackEntry::artist)
         val store = analysisStore(context)
         val profile = profileFor(mood)
         val nowMs = System.currentTimeMillis()
         val rng = Random(nowMs / 60_000L + mood.ordinal)
-        val artistProfiles = buildArtistProfiles(allSongs, store, nowMs)
+        val sharedArtistProfiles = artistProfiles ?: buildArtistProfiles(allSongs, store, nowMs)
 
         var analysisHits = 0
         var inferredHits = 0
@@ -346,7 +356,7 @@ object LocalSmartEngine {
                 score += 14.0
             }
 
-            val eff = effectiveFeaturesFor(song, store, artistProfiles, nowMs)
+            val eff = effectiveFeaturesFor(song, store, sharedArtistProfiles, nowMs)
             if (eff != null) {
                 featureBySongId[song.videoId] = eff.features
                 if (eff.isDirect) {
@@ -359,7 +369,7 @@ object LocalSmartEngine {
             }
 
             if (song.videoId in likedIds) score += 8.0
-            val stat = findTrackStat(stats, song)
+            val stat = findTrackStat(stats, titleArtistStats, song)
             if (stat != null && (stat.plays > 0 || stat.ms > 30_000L)) {
                 score += 5.0
             }
@@ -390,6 +400,7 @@ object LocalSmartEngine {
         val nowMs = System.currentTimeMillis()
         val artistProfiles = buildArtistProfiles(allSongs, store, nowMs)
         val stats = runCatching { ListeningStats.allTrackEntriesSnapshot() }.getOrElse { emptyMap() }
+        val titleArtistStats = NormalizedTrackLookup(stats.values, TrackEntry::title, TrackEntry::artist)
         val rng = Random(nowMs / 120_000L + vibeId.hashCode())
         val featureBySongId = HashMap<String, AudioFeatures>()
 
@@ -428,7 +439,7 @@ object LocalSmartEngine {
                     if (listOf("instrumental", "piano", "classical", "ambient", "score", "soundtrack", "lofi", "lo-fi").any { text.contains(it) }) score += 22.0
                 }
             }
-            if ((findTrackStat(stats, song)?.plays ?: 0) > 0) score += 4.0
+            if ((findTrackStat(stats, titleArtistStats, song)?.plays ?: 0) > 0) score += 4.0
             song to score
         }.sortedByDescending { it.second }
 
@@ -451,31 +462,34 @@ object LocalSmartEngine {
         val nowMs = System.currentTimeMillis()
         val profiles = buildArtistProfiles(allSongs, store, nowMs)
 
-        val songsByArtist = HashMap<String, MutableList<Song>>()
         val genresByArtist = HashMap<String, MutableSet<String>>()
         val collabPartners = HashSet<String>()
+        val songsByArtist = groupByNormalizedLocalName(allSongs) {
+            allArtistCreditsOf(it).firstOrNull()
+        }
 
         for (song in allSongs) {
             val credits = allArtistCreditsOf(song)
-            val hasTarget = credits.any { it.lowercase(Locale.ROOT) == targetLower }
+            val hasTarget = credits.any { it.normalizedLocalNameKey() == targetLower }
             if (hasTarget) {
                 credits.forEach { c ->
-                    if (c.lowercase(Locale.ROOT) != targetLower) collabPartners.add(c.lowercase(Locale.ROOT))
+                    if (c.normalizedLocalNameKey() != targetLower) {
+                        collabPartners.add(c.normalizedLocalNameKey())
+                    }
                 }
             }
             val lead = credits.firstOrNull() ?: continue
             val genre = LocalMediaRepository.genreOf(song)?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotBlank() }
-            songsByArtist.getOrPut(lead) { ArrayList() }.add(song)
-            if (genre != null) genresByArtist.getOrPut(lead.lowercase(Locale.ROOT)) { HashSet() }.add(genre)
+            if (genre != null) genresByArtist.getOrPut(lead.normalizedLocalNameKey()) { HashSet() }.add(genre)
         }
 
         val targetProfile = profiles[targetLower]
         val targetGenres = genresByArtist[targetLower].orEmpty()
 
-        songsByArtist.entries
-            .filter { (name, list) -> name.lowercase(Locale.ROOT) != targetLower && list.size >= 2 }
+        songsByArtist
+            .filter { (name, songs) -> name.normalizedLocalNameKey() != targetLower && songs.size >= 2 }
             .map { (name, songs) ->
-                val lower = name.lowercase(Locale.ROOT)
+                val lower = name.normalizedLocalNameKey()
                 val p = profiles[lower]
                 var score = minOf(songs.size, 8) * 1.0
                 if (lower in collabPartners) score += 40.0
@@ -570,13 +584,14 @@ object LocalSmartEngine {
         if (candidates.isEmpty()) return@withContext emptyList()
 
         val stats = runCatching { ListeningStats.allTrackEntriesSnapshot() }.getOrElse { emptyMap() }
+        val titleArtistStats = NormalizedTrackLookup(stats.values, TrackEntry::title, TrackEntry::artist)
         val likedIds = runCatching {
             LocalFavoritesStore.getLikedSongs(allSongs).mapTo(HashSet()) { it.videoId }
         }.getOrElse { emptySet() }
         val store = analysisStore(context)
         val nowMs = System.currentTimeMillis()
 
-        val seedMeta = buildCandidateMeta(seedSong, store, stats, likedIds, nowMs)
+        val seedMeta = buildCandidateMeta(seedSong, store, stats, titleArtistStats, likedIds, nowMs)
         val sessionAnchorGenre = (existing.takeLast(3) + seedSong)
             .distinctBy { it.videoId }
             .mapNotNull { LocalMediaRepository.genreOf(it)?.trim()?.lowercase(Locale.ROOT)?.takeIf(String::isNotBlank) }
@@ -586,7 +601,7 @@ object LocalSmartEngine {
             ?.key
 
         val remaining = candidates.mapTo(ArrayList(candidates.size)) {
-            buildCandidateMeta(it, store, stats, likedIds, nowMs)
+            buildCandidateMeta(it, store, stats, titleArtistStats, likedIds, nowMs)
         }
         val rng = Random(nowMs / 10_000L + seedSong.videoId.hashCode())
 
@@ -685,6 +700,7 @@ object LocalSmartEngine {
         song: Song,
         store: AnalysisStore,
         stats: Map<String, TrackEntry>,
+        titleArtistStats: NormalizedTrackLookup<TrackEntry>,
         likedIds: Set<String>,
         nowMs: Long,
     ): CandidateMeta {
@@ -712,7 +728,7 @@ object LocalSmartEngine {
             folder = song.localPath?.let { File(it).parent },
             album = song.albumName?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotBlank() },
             features = featuresFor(store, song.videoId, nowMs),
-            stat = findTrackStat(stats, song),
+            stat = findTrackStat(stats, titleArtistStats, song),
             liked = song.videoId in likedIds,
         )
     }
@@ -799,15 +815,29 @@ object LocalSmartEngine {
         if (features == null || features.key.isBlank() || features.keyConfidence < 0.25) "" else features.key
 
     private fun harmonicallyCompatible(left: String, right: String): Boolean {
-        val partsL = left.trim().split(' ')
-        val partsR = right.trim().split(' ')
-        val leftIndex = KEY_INDEX[partsL.firstOrNull()] ?: return false
-        val rightIndex = KEY_INDEX[partsR.firstOrNull()] ?: return false
-        val leftMode = partsL.getOrNull(1)
-        val rightMode = partsR.getOrNull(1)
-        val distance = min((leftIndex - rightIndex + 12) % 12, (rightIndex - leftIndex + 12) % 12)
-        if (leftMode != null && rightMode != null && leftMode != rightMode) return distance <= 1
-        return distance <= 2 || distance == 5
+        fun pitchClass(key: String): Int? {
+            val parts = key.trim().split(Regex("\\s+"), limit = 2)
+            val root = parts.firstOrNull()?.let {
+                if (isMinorKey(key) && it.endsWith("m", ignoreCase = true)) it.dropLast(1) else it
+            } ?: return null
+            return KEY_INDEX.entries.firstOrNull { it.key.equals(root, ignoreCase = true) }?.value
+        }
+
+        val leftMinor = isMinorKey(left)
+        val rightMinor = isMinorKey(right)
+        val leftMajor = isMajorKey(left)
+        val rightMajor = isMajorKey(right)
+        if (leftMinor == leftMajor || rightMinor == rightMajor) return false
+
+        val leftIndex = pitchClass(left) ?: return false
+        val rightIndex = pitchClass(right) ?: return false
+        val leftMajorEquivalent = if (leftMinor) (leftIndex + 3) % 12 else leftIndex
+        val rightMajorEquivalent = if (rightMinor) (rightIndex + 3) % 12 else rightIndex
+        val distance = min(
+            (leftMajorEquivalent - rightMajorEquivalent + 12) % 12,
+            (rightMajorEquivalent - leftMajorEquivalent + 12) % 12,
+        )
+        return distance == 0 || distance == 5
     }
 
     private fun scoreAnalysisForMood(features: AudioFeatures, profile: MoodProfile): Double {
@@ -843,12 +873,13 @@ object LocalSmartEngine {
             abs(ratio / 2.0 - 1.0) <= 0.10
     }
 
-    private fun findTrackStat(stats: Map<String, TrackEntry>, song: Song): TrackEntry? {
+    private fun findTrackStat(
+        stats: Map<String, TrackEntry>,
+        titleArtistStats: NormalizedTrackLookup<TrackEntry>,
+        song: Song,
+    ): TrackEntry? {
         stats[song.videoId]?.let { return it }
-        return stats.values.firstOrNull { entry ->
-            entry.title.equals(song.title, ignoreCase = true) &&
-                entry.artist.equals(song.artist, ignoreCase = true)
-        }
+        return titleArtistStats[song.title, song.artist]
     }
 
     private fun selectWithArtistCap(

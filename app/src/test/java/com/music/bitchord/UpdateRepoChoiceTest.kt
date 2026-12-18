@@ -59,6 +59,12 @@ class UpdateRepoChoiceTest {
     }
 
     @Test
+    fun `a fourth numeric version segment supersedes its base release`() {
+        assertEquals(true, AppUpdateChecker.isNewer("1.11.1.2", "1.11.1"))
+        assertEquals(true, AppUpdateChecker.isNewer("1.11.1.2", "1.11.1.1"))
+    }
+
+    @Test
     fun `neither repo answering offers nothing`() {
         assertNull(AppUpdateChecker.newest(listOf(null, null)))
     }

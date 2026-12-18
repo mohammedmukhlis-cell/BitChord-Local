@@ -80,6 +80,16 @@ class UpdateAssetSelectionTest {
     }
 
     @Test
+    fun `TV selects a numeric hotfix artifact without an ABI suffix`() {
+        val update = AppUpdateChecker.findTvUpdate(
+            releases(listOf("BitChordTV-v1.11.1.12.apk")),
+            emptyList(),
+            "BitChordTV-",
+        )
+        assertEquals("1.11.1.12", update?.version)
+    }
+
+    @Test
     fun `TV has nothing to offer when no release has a TV APK`() {
         assertNull(AppUpdateChecker.findTvUpdate(releases(listOf("BitChord-v1.12.apk")), emptyList(), "BitChordTV-"))
     }

@@ -101,6 +101,7 @@ import com.music.bitchord.playback.audio.bitperfect.DacVolume
 import com.music.bitchord.playback.audio.bitperfect.usb.UsbDirectDevices
 import com.music.bitchord.playback.audio.bluetooth.BluetoothAudioTracker
 import com.music.bitchord.playback.audio.bluetooth.BluetoothTelemetry
+import com.music.bitchord.BitChordApplication
 import com.music.bitchord.MainActivity
 import com.music.bitchord.data.listentogether.ListenTogether
 import com.music.bitchord.data.listentogether.partyQueueIndexOf
@@ -1853,6 +1854,13 @@ class PlaybackService : MediaLibraryService() {
             // usually *not* the one playing, which is exactly why the lines
             // have to say. See [TrackLog.about].
             val about = TrackLog.about(mediaIdIn(dataSpec.uri))
+            val isLocalFile = dataSpec.uri.authority != "source" &&
+                (dataSpec.uri.scheme == "content" || dataSpec.uri.scheme == "file")
+            if (!isLocalFile) {
+                runBlocking(about) {
+                    (applicationContext as? BitChordApplication)?.awaitBackgroundInit()
+                }
+            }
             // A source-backed track is resolved by whichever source can serve
             // it, which is not necessarily the one it was queued from — see
             // [SourceResolver.resolve]. Handled ahead of the YouTube path
