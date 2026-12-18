@@ -31,6 +31,7 @@ class LocalMusicHomeRepository(private val context: Context) {
         }
 
         val songMap = allSongs.associateBy { it.videoId }
+        val titleArtistLookup = NormalizedTrackLookup(allSongs, Song::title, Song::artist)
         val shelves = mutableListOf<HomeShelf>()
         val shelfSongs = mutableMapOf<String, List<Song>>()
 
@@ -38,9 +39,7 @@ class LocalMusicHomeRepository(private val context: Context) {
         runCatching {
             val recentEntries = ListeningStats.getRecentlyPlayed(limit = 24)
             val recentTracks = recentEntries.mapNotNull { entry ->
-                songMap[entry.id] ?: allSongs.firstOrNull { s ->
-                    s.title.equals(entry.title, ignoreCase = true) && s.artist.equals(entry.artist, ignoreCase = true)
-                }
+                songMap[entry.id] ?: titleArtistLookup[entry.title, entry.artist]
             }.distinctBy { it.videoId }
 
             if (recentTracks.isNotEmpty()) {
@@ -61,9 +60,7 @@ class LocalMusicHomeRepository(private val context: Context) {
         runCatching {
             val dailyEntries = ListeningStats.getDailyListeningTracks(limit = 20)
             val dailyTracks = dailyEntries.mapNotNull { entry ->
-                val song = songMap[entry.id] ?: allSongs.firstOrNull { s ->
-                    s.title.equals(entry.title, ignoreCase = true) && s.artist.equals(entry.artist, ignoreCase = true)
-                }
+                val song = songMap[entry.id] ?: titleArtistLookup[entry.title, entry.artist]
                 song?.let { entry to it }
             }.distinctBy { it.second.videoId }
 
@@ -89,9 +86,7 @@ class LocalMusicHomeRepository(private val context: Context) {
         runCatching {
             val weeklyEntries = ListeningStats.getWeeklyListeningTracks(limit = 24)
             val weeklyTracks = weeklyEntries.mapNotNull { entry ->
-                val song = songMap[entry.id] ?: allSongs.firstOrNull { s ->
-                    s.title.equals(entry.title, ignoreCase = true) && s.artist.equals(entry.artist, ignoreCase = true)
-                }
+                val song = songMap[entry.id] ?: titleArtistLookup[entry.title, entry.artist]
                 song?.let { entry to it }
             }.distinctBy { it.second.videoId }.take(20)
 
@@ -115,7 +110,7 @@ class LocalMusicHomeRepository(private val context: Context) {
 
         // 5. QUICK PICKS (Smart mix of top artists + liked + random seeds)
         runCatching {
-            val quickPicks = generateQuickPicks(allSongs)
+            val quickPicks = generateQuickPicks(allSongs, songMap, titleArtistLookup)
             if (quickPicks.isNotEmpty()) {
                 val title = "Quick picks"
                 shelves.add(
@@ -143,9 +138,7 @@ class LocalMusicHomeRepository(private val context: Context) {
                     }
                 }
                 fun findMatch(id: String, title: String, artist: String): Song? =
-                    songMap[id] ?: allSongs.firstOrNull { s ->
-                        s.title.equals(title, ignoreCase = true) && s.artist.equals(artist, ignoreCase = true)
-                    }
+                    songMap[id] ?: titleArtistLookup[title, artist]
 
                 ListeningStats.getWeeklyListeningTracks(limit = 18).forEach { entry ->
                     addIfPresent(findMatch(entry.id, entry.title, entry.artist))
@@ -186,9 +179,7 @@ class LocalMusicHomeRepository(private val context: Context) {
             runCatching {
                 val topEntries = ListeningStats.getAllTimeTopTracks(limit = 20)
                 val topSongs = topEntries.mapNotNull { entry ->
-                    songMap[entry.id] ?: allSongs.firstOrNull { s ->
-                        s.title.equals(entry.title, ignoreCase = true) && s.artist.equals(entry.artist, ignoreCase = true)
-                    }
+                    songMap[entry.id] ?: titleArtistLookup[entry.title, entry.artist]
                 }.distinctBy { it.videoId }
 
                 if (topSongs.isNotEmpty()) {
@@ -210,9 +201,7 @@ class LocalMusicHomeRepository(private val context: Context) {
         runCatching {
             val forgottenEntries = ListeningStats.getForgottenFavorites(limit = 20, notPlayedDays = 14)
             val forgottenSongs = forgottenEntries.mapNotNull { entry ->
-                songMap[entry.id] ?: allSongs.firstOrNull { s ->
-                    s.title.equals(entry.title, ignoreCase = true) && s.artist.equals(entry.artist, ignoreCase = true)
-                }
+                songMap[entry.id] ?: titleArtistLookup[entry.title, entry.artist]
             }.distinctBy { it.videoId }.take(16)
 
             if (forgottenSongs.isNotEmpty()) {
@@ -286,7 +275,11 @@ class LocalMusicHomeRepository(private val context: Context) {
         HomeFeedResult(shelves, shelfSongs)
     }
 
-    private suspend fun generateQuickPicks(allSongs: List<Song>): List<Song> {
+    private suspend fun generateQuickPicks(
+        allSongs: List<Song>,
+        songMap: Map<String, Song>,
+        titleArtistLookup: NormalizedTrackLookup<Song>,
+    ): List<Song> {
         val candidates = mutableListOf<Song>()
         val seen = mutableSetOf<String>()
 
@@ -303,11 +296,8 @@ class LocalMusicHomeRepository(private val context: Context) {
         }
 
         val topTracks = runCatching { ListeningStats.getAllTimeTopTracks(10) }.getOrNull().orEmpty()
-        val songMap = allSongs.associateBy { it.videoId }
         topTracks.forEach { entry ->
-            val song = songMap[entry.id] ?: allSongs.firstOrNull { s ->
-                s.title.equals(entry.title, ignoreCase = true) && s.artist.equals(entry.artist, ignoreCase = true)
-            }
+            val song = songMap[entry.id] ?: titleArtistLookup[entry.title, entry.artist]
             if (song != null && seen.add(song.videoId)) {
                 candidates.add(song)
             }
@@ -495,6 +485,8 @@ class LocalMusicHomeRepository(private val context: Context) {
         val allSongs = LocalMediaRepository.getLocalMusic(context)
         if (allSongs.isEmpty()) return@withContext HomeFeedResult(emptyList(), emptyMap())
 
+        val songMap = allSongs.associateBy { it.videoId }
+        val titleArtistLookup = NormalizedTrackLookup(allSongs, Song::title, Song::artist)
         val stats = runCatching { ListeningStats.allTrackEntriesSnapshot() }.getOrElse { emptyMap() }
         val shelves = mutableListOf<HomeShelf>()
         val shelfSongs = mutableMapOf<String, List<Song>>()
@@ -587,7 +579,7 @@ class LocalMusicHomeRepository(private val context: Context) {
                 addCollectionShelves("Favorites", tracks, "${tracks.size} liked tracks")
             }
             browseId == "local:explore:mostplayed" -> {
-                val tracks = mostPlayedLocalSongs(allSongs).ifEmpty { allSongs.take(25) }
+                val tracks = mostPlayedLocalSongs(songMap, titleArtistLookup).ifEmpty { allSongs.take(25) }
                 addCollectionShelves("Most Played", tracks, "Your all-time top tracks")
             }
             browseId == "local:explore:recent" -> {
@@ -606,14 +598,15 @@ class LocalMusicHomeRepository(private val context: Context) {
         if (allSongs.isEmpty()) return@withContext emptyList()
 
         val songMap = allSongs.associateBy { it.videoId }
+        val titleArtistLookup = NormalizedTrackLookup(allSongs, Song::title, Song::artist)
         val mixes = mutableListOf<KeyedMix>()
 
         val weeklyTop = ListeningStats.getWeeklyListeningTracks(limit = 10).mapNotNull { e ->
-            songMap[e.id] ?: allSongs.firstOrNull { it.title.equals(e.title, ignoreCase = true) && it.artist.equals(e.artist, ignoreCase = true) }
+            songMap[e.id] ?: titleArtistLookup[e.title, e.artist]
         }
-        val mostPlayed = mostPlayedLocalSongs(allSongs)
+        val mostPlayed = mostPlayedLocalSongs(songMap, titleArtistLookup)
         val forgotten = ListeningStats.getForgottenFavorites(limit = 16, notPlayedDays = 14).mapNotNull { e ->
-            songMap[e.id] ?: allSongs.firstOrNull { it.title.equals(e.title, ignoreCase = true) && it.artist.equals(e.artist, ignoreCase = true) }
+            songMap[e.id] ?: titleArtistLookup[e.title, e.artist]
         }
         val recentAdded = allSongs.sortedByDescending { it.localDateAddedSeconds ?: it.localDateModifiedSeconds ?: 0L }
 
@@ -673,8 +666,9 @@ class LocalMusicHomeRepository(private val context: Context) {
             TopPickMood.FITNESS to "Workout Supermix",
             TopPickMood.FEEL_GOOD to "Feel Good Supermix",
         )
+        val artistProfiles = LocalSmartEngine.buildArtistSonicProfiles(context, allSongs)
         moodStations.forEach { (mood, title) ->
-            val moodQueue = LocalSmartEngine.buildMoodQueue(context, mood, limit = 12)
+            val moodQueue = LocalSmartEngine.buildMoodQueue(context, mood, limit = 12, artistProfiles = artistProfiles)
             if (moodQueue.isNotEmpty()) {
                 mixes.add(
                     KeyedMix(
@@ -735,12 +729,12 @@ class LocalMusicHomeRepository(private val context: Context) {
         mixes
     }
 
-    private suspend fun mostPlayedLocalSongs(allSongs: List<Song>): List<Song> {
-        val songMap = allSongs.associateBy { it.videoId }
+    private suspend fun mostPlayedLocalSongs(
+        songMap: Map<String, Song>,
+        titleArtistLookup: NormalizedTrackLookup<Song>,
+    ): List<Song> {
         return ListeningStats.getAllTimeTopTracks(limit = 30).mapNotNull { entry ->
-            songMap[entry.id] ?: allSongs.firstOrNull { s ->
-                s.title.equals(entry.title, ignoreCase = true) && s.artist.equals(entry.artist, ignoreCase = true)
-            }
+            songMap[entry.id] ?: titleArtistLookup[entry.title, entry.artist]
         }.distinctBy { it.videoId }
     }
 
