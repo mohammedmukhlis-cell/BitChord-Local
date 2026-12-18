@@ -34,6 +34,7 @@ class LocalSmartEngineTest {
     @Test
     fun `relative major and minor keys match without semitone clashes`() {
         assertTrue(compatible("C major", "A minor"))
+        assertTrue(compatible("C major", "Em"))
         assertTrue(compatible("C", "Am"))
         assertFalse(compatible("C major", "C# minor"))
         assertFalse(compatible("C major", "C minor"))
