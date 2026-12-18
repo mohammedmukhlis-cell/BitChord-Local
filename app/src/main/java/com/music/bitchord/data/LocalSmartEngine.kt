@@ -799,15 +799,29 @@ object LocalSmartEngine {
         if (features == null || features.key.isBlank() || features.keyConfidence < 0.25) "" else features.key
 
     private fun harmonicallyCompatible(left: String, right: String): Boolean {
-        val partsL = left.trim().split(' ')
-        val partsR = right.trim().split(' ')
-        val leftIndex = KEY_INDEX[partsL.firstOrNull()] ?: return false
-        val rightIndex = KEY_INDEX[partsR.firstOrNull()] ?: return false
-        val leftMode = partsL.getOrNull(1)
-        val rightMode = partsR.getOrNull(1)
-        val distance = min((leftIndex - rightIndex + 12) % 12, (rightIndex - leftIndex + 12) % 12)
-        if (leftMode != null && rightMode != null && leftMode != rightMode) return distance <= 1
-        return distance <= 2 || distance == 5
+        fun pitchClass(key: String): Int? {
+            val parts = key.trim().split(Regex("\\s+"), limit = 2)
+            val root = parts.firstOrNull()?.let {
+                if (isMinorKey(key) && it.endsWith("m", ignoreCase = true)) it.dropLast(1) else it
+            } ?: return null
+            return KEY_INDEX.entries.firstOrNull { it.key.equals(root, ignoreCase = true) }?.value
+        }
+
+        val leftMinor = isMinorKey(left)
+        val rightMinor = isMinorKey(right)
+        val leftMajor = isMajorKey(left)
+        val rightMajor = isMajorKey(right)
+        if (leftMinor == leftMajor || rightMinor == rightMajor) return false
+
+        val leftIndex = pitchClass(left) ?: return false
+        val rightIndex = pitchClass(right) ?: return false
+        val leftMajorEquivalent = if (leftMinor) (leftIndex + 3) % 12 else leftIndex
+        val rightMajorEquivalent = if (rightMinor) (rightIndex + 3) % 12 else rightIndex
+        val distance = min(
+            (leftMajorEquivalent - rightMajorEquivalent + 12) % 12,
+            (rightMajorEquivalent - leftMajorEquivalent + 12) % 12,
+        )
+        return distance == 0 || distance == 5
     }
 
     private fun scoreAnalysisForMood(features: AudioFeatures, profile: MoodProfile): Double {
