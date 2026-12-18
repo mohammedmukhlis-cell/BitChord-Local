@@ -258,8 +258,11 @@ object OfflinePlaylists {
 
     fun importRawJson(raw: String?) {
         if (raw.isNullOrBlank() || !this::prefs.isInitialized) return
-        prefs.edit().putString(KEY_PLAYLISTS, raw).apply()
-        synchronized(lock) { publish(load()) }
+        val validated = runCatching { JSONArray(raw).toString() }.getOrNull() ?: return
+        synchronized(lock) {
+            prefs.edit().putString(KEY_PLAYLISTS, validated).apply()
+            publish(load())
+        }
     }
 
     private fun Song.toJson(): JSONObject = JSONObject().apply {

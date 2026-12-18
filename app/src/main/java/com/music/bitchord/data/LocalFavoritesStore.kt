@@ -13,18 +13,22 @@ object LocalFavoritesStore {
     private const val KEY_FAVORITES = "favorites_json"
 
     private lateinit var prefs: SharedPreferences
+    private val lock = Any()
     private val _likedSongIds = MutableStateFlow<Set<String>>(emptySet())
     val likedSongIds = _likedSongIds.asStateFlow()
 
     private val favoritesMap = LinkedHashMap<String, Long>()
 
     fun init(context: Context) {
-        prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-        load()
-        LikeState.seedLiked(favoritesMap.keys)
+        val snapshot = synchronized(lock) {
+            prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            loadLocked()
+            favoritesMap.keys.toSet()
+        }
+        LikeState.seedLiked(snapshot)
     }
 
-    private fun load() {
+    private fun loadLocked() {
         if (!this::prefs.isInitialized) return
         val raw = prefs.getString(KEY_FAVORITES, null) ?: return
         runCatching {
@@ -39,48 +43,62 @@ object LocalFavoritesStore {
         }
     }
 
-    fun isLiked(videoId: String): Boolean = videoId in favoritesMap
+    fun isLiked(videoId: String): Boolean = synchronized(lock) { videoId in favoritesMap }
 
     fun toggleLike(videoId: String): Boolean {
-        return if (isLiked(videoId)) {
-            setLiked(videoId, false)
-            false
-        } else {
-            setLiked(videoId, true)
-            true
+        val nowLiked = synchronized(lock) {
+            val target = videoId !in favoritesMap
+            if (target) {
+                favoritesMap[videoId] = System.currentTimeMillis()
+            } else {
+                favoritesMap.remove(videoId)
+            }
+            _likedSongIds.value = favoritesMap.keys.toSet()
+            persistLocked()
+            target
         }
+        LikeState.set(videoId, if (nowLiked) LikeStatus.LIKE else LikeStatus.INDIFFERENT)
+        return nowLiked
     }
 
     fun setLiked(videoId: String, liked: Boolean) {
-        if (liked) {
-            favoritesMap[videoId] = System.currentTimeMillis()
-            LikeState.set(videoId, LikeStatus.LIKE)
-        } else {
-            favoritesMap.remove(videoId)
-            LikeState.set(videoId, LikeStatus.INDIFFERENT)
+        synchronized(lock) {
+            if (liked) {
+                favoritesMap[videoId] = System.currentTimeMillis()
+            } else {
+                favoritesMap.remove(videoId)
+            }
+            _likedSongIds.value = favoritesMap.keys.toSet()
+            persistLocked()
         }
-        _likedSongIds.value = favoritesMap.keys.toSet()
-        persist()
+        LikeState.set(videoId, if (liked) LikeStatus.LIKE else LikeStatus.INDIFFERENT)
     }
 
     fun getLikedSongs(allSongs: List<Song>): List<Song> {
+        val entries = synchronized(lock) { favoritesMap.entries.map { it.key to it.value } }
         val byId = allSongs.associateBy { it.videoId }
-        return favoritesMap.entries
-            .sortedByDescending { it.value }
-            .mapNotNull { byId[it.key] }
+        return entries
+            .sortedByDescending { it.second }
+            .mapNotNull { byId[it.first] }
     }
 
-    fun exportAll(): Map<String, Long> = HashMap(favoritesMap)
+    fun exportAll(): Map<String, Long> = synchronized(lock) { HashMap(favoritesMap) }
 
     fun importAll(entries: Map<String, Long>) {
-        favoritesMap.clear()
-        favoritesMap.putAll(entries)
-        _likedSongIds.value = favoritesMap.keys.toSet()
-        LikeState.seedLiked(favoritesMap.keys)
-        persist()
+        val (removed, keysSnapshot) = synchronized(lock) {
+            val removedKeys = favoritesMap.keys - entries.keys
+            favoritesMap.clear()
+            favoritesMap.putAll(entries)
+            val keys = favoritesMap.keys.toSet()
+            _likedSongIds.value = keys
+            persistLocked()
+            removedKeys to keys
+        }
+        removed.forEach { LikeState.set(it, LikeStatus.INDIFFERENT) }
+        LikeState.seedLiked(keysSnapshot)
     }
 
-    private fun persist() {
+    private fun persistLocked() {
         if (!this::prefs.isInitialized) return
         runCatching {
             val json = JSONObject()

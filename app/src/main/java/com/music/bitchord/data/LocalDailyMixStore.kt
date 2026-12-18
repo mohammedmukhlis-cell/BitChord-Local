@@ -36,6 +36,7 @@ object LocalDailyMixStore {
 
     @Volatile private var cachedMixes: List<DailyMix>? = null
     @Volatile private var cachedEpochDay: Long = -1L
+    @Volatile private var cacheFile: File? = null
 
     /** Splits an artist credit string into individual normalized artist names. */
     fun splitArtistCredits(rawArtist: String): List<String> {
@@ -57,6 +58,7 @@ object LocalDailyMixStore {
     fun invalidateCache() {
         cachedMixes = null
         cachedEpochDay = -1L
+        runCatching { cacheFile?.delete() }
     }
 
     suspend fun getDailyMixes(context: Context): List<DailyMix> = withContext(Dispatchers.IO) {
@@ -67,7 +69,7 @@ object LocalDailyMixStore {
         if (allSongs.isEmpty()) return@withContext emptyList()
 
         // 1. Try reading disk cache for instant (<5ms) cold-start hydration
-        val file = File(context.filesDir, FILE_NAME)
+        val file = File(context.filesDir, FILE_NAME).also { cacheFile = it }
         if (file.exists()) {
             val restored = runCatching {
                 val json = JSONObject(file.readText())
