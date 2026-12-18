@@ -262,11 +262,18 @@ jobs:
         if: steps.fetch-upstream.outputs.should_build == 'true'
         run: |
           VERSION_ARGS=()
+          BASE_CODE=$(grep -oE 'extra\["bitchordVersionCode"\].*?: ([0-9]+)' build.gradle.kts | grep -oE '[0-9]+' | tail -n 1)
+          if [ -z "$BASE_CODE" ]; then
+            echo "ERROR: Could not determine base version code from build.gradle.kts." >&2
+            exit 1
+          fi
+          HOTFIX_OFFSET=0
           if [ "${{ github.event_name }}" = "push" ]; then
             RELEASE_TAG="${{ steps.fetch-upstream.outputs.release_tag }}"
             VERSION_ARGS+=("-PbitchordVersionName=${RELEASE_TAG#v}")
-            VERSION_ARGS+=("-PbitchordVersionCode=$((47 + GITHUB_RUN_NUMBER))")
+            HOTFIX_OFFSET=$((GITHUB_RUN_NUMBER % 10000))
           fi
+          VERSION_ARGS+=("-PbitchordVersionCode=$((BASE_CODE * 10000 + HOTFIX_OFFSET))")
           ./gradlew assembleProdRelease \
             "${VERSION_ARGS[@]}" \
             --no-daemon \
