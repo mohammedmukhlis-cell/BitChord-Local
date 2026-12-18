@@ -70,6 +70,16 @@ object LocalFavoritesStore {
             .mapNotNull { byId[it.key] }
     }
 
+    fun exportAll(): Map<String, Long> = HashMap(favoritesMap)
+
+    fun importAll(entries: Map<String, Long>) {
+        favoritesMap.clear()
+        favoritesMap.putAll(entries)
+        _likedSongIds.value = favoritesMap.keys.toSet()
+        LikeState.seedLiked(favoritesMap.keys)
+        persist()
+    }
+
     private fun persist() {
         if (!this::prefs.isInitialized) return
         runCatching {

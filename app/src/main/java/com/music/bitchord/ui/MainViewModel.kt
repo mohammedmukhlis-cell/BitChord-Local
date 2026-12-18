@@ -182,10 +182,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val allLocal = preloaded ?: LocalMediaRepository.getLocalMusic(getApplication())
         val stats = runCatching { ListeningStats.allTrackEntriesSnapshot() }.getOrElse { emptyMap() }
         return allLocal
-            .filter {
-                LocalDailyMixStore.leadArtistOf(it.artist).equals(artistName, ignoreCase = true) ||
-                    LocalDailyMixStore.splitArtistCredits(it.artist).any { credit -> credit.equals(artistName, ignoreCase = true) } ||
-                    it.artist.equals(artistName, ignoreCase = true)
+            .filter { song ->
+                LocalDailyMixStore.leadArtistOf(song.artist).equals(artistName, ignoreCase = true) ||
+                    com.music.bitchord.data.LocalSmartEngine.allArtistCreditsOf(song).any { credit ->
+                        credit.equals(artistName, ignoreCase = true)
+                    } ||
+                    song.artist.equals(artistName, ignoreCase = true)
             }
             .sortedWith(
                 compareByDescending<Song> { stats[it.videoId]?.plays ?: 0 }
@@ -3281,6 +3283,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             browseId.startsWith("local:mood-station:") -> BrowseType.PLAYLIST
             browseId.startsWith("local:artist-radio:") -> BrowseType.PLAYLIST
             browseId.startsWith("local:explore:") -> BrowseType.PLAYLIST
+            browseId.startsWith("local:vibe:") -> BrowseType.PLAYLIST
             browseId.startsWith("local:album:") -> BrowseType.ALBUM
             browseId.startsWith("local:artist:") -> BrowseType.ARTIST
             browseId.startsWith("UC") -> BrowseType.ARTIST
@@ -3429,7 +3432,25 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 val artistName = browseId.removePrefix("local:artist:")
                 name = artistName
                 val songs = localSongsForArtist(artistName)
-                localArtistAlbumShelf(songs)?.let { sections = listOf(it) }
+                val albumShelf = localArtistAlbumShelf(songs)
+                val similarArtists = com.music.bitchord.data.LocalSmartEngine
+                    .findSimilarLocalArtists(getApplication(), artistName, limit = 10)
+                    .takeIf { it.isNotEmpty() }
+                    ?.let { sims ->
+                        HomeShelf(
+                            title = "Similar in your library",
+                            items = sims.map { (simArtist, simSongs) ->
+                                ShelfItem(
+                                    title = simArtist,
+                                    subtitle = "${simSongs.size} local ${if (simSongs.size == 1) "track" else "tracks"}",
+                                    thumbnailUrl = simSongs.firstOrNull { !it.thumbnailUrl.isNullOrBlank() }?.thumbnailUrl,
+                                    videoId = null,
+                                    browseId = "local:artist:$simArtist",
+                                )
+                            },
+                        )
+                    }
+                sections = listOfNotNull(albumShelf, similarArtists)
                 val albumCount = songs.mapNotNull { it.albumName?.takeIf(String::isNotBlank) }.distinct().size
                 credit = if (albumCount > 0) "$albumCount albums • ${songs.size} tracks" else "${songs.size} tracks"
                 artwork = songs.firstOrNull { !it.thumbnailUrl.isNullOrBlank() }?.thumbnailUrl
@@ -3856,6 +3877,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 val allLocal = LocalMediaRepository.getLocalMusic(context)
                 val songs = com.music.bitchord.data.LocalFavoritesStore.getLikedSongs(allLocal)
                 nonEmpty(songs) { text(R.string.offline_liked_empty) }
+            }
+            browseId.startsWith("local:vibe:") -> {
+                val vibeId = browseId.removePrefix("local:vibe:")
+                val songs = com.music.bitchord.data.LocalSmartEngine.buildSonicVibeTracks(context, vibeId, limit = 35)
+                nonEmpty(songs) { text(R.string.no_local_audio_found) }
             }
             browseId.startsWith("local:album:") -> {
                 val albumName = browseId.removePrefix("local:album:")

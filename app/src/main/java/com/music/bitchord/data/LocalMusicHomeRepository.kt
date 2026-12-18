@@ -449,6 +449,45 @@ class LocalMusicHomeRepository(private val context: Context) {
             sections.add(MoodGenreSection(title = "Collections", items = collections))
         }
 
+        val vibeItems = listOf(
+            MoodGenre(
+                title = "Slow & Mellow",
+                browseId = "local:vibe:slow",
+                params = null,
+                thumbnailUrl = coverMatching(listOf("acoustic", "ballad", "slow", "ambient", "piano"), 2),
+                stripeColor = 0xFF536D88L,
+            ),
+            MoodGenre(
+                title = "Mid-Tempo Groove",
+                browseId = "local:vibe:groove",
+                params = null,
+                thumbnailUrl = coverMatching(listOf("r&b", "soul", "indie", "jazz", "chill"), 5),
+                stripeColor = 0xFF7D6B9EL,
+            ),
+            MoodGenre(
+                title = "High Energy",
+                browseId = "local:vibe:high",
+                params = null,
+                thumbnailUrl = coverMatching(listOf("dance", "hip-hop", "rap", "rock", "electronic"), 7),
+                stripeColor = 0xFFC95C42L,
+            ),
+            MoodGenre(
+                title = "Late-Night Minor",
+                browseId = "local:vibe:latenight",
+                params = null,
+                thumbnailUrl = coverMatching(listOf("night", "late", "after", "r&b", "dark"), 11),
+                stripeColor = 0xFF434C6BL,
+            ),
+            MoodGenre(
+                title = "Instrumental & Focus",
+                browseId = "local:vibe:instrumental",
+                params = null,
+                thumbnailUrl = coverMatching(listOf("instrumental", "piano", "classical", "ambient", "score"), 13),
+                stripeColor = 0xFF4A7C64L,
+            ),
+        )
+        sections.add(MoodGenreSection(title = "By Tempo & Vibe", items = vibeItems))
+
         sections
     }
 
@@ -511,6 +550,19 @@ class LocalMusicHomeRepository(private val context: Context) {
         }
 
         when {
+            browseId.startsWith("local:vibe:") -> {
+                val vibeId = browseId.removePrefix("local:vibe:")
+                val tracks = LocalSmartEngine.buildSonicVibeTracks(context, vibeId, limit = 35)
+                val shelfLabel = when (vibeId) {
+                    "slow" -> "Slow & Mellow"
+                    "groove" -> "Mid-Tempo Groove"
+                    "high" -> "High Energy"
+                    "latenight" -> "Late-Night Minor"
+                    "instrumental" -> "Instrumental & Focus"
+                    else -> "Tempo Mix"
+                }
+                addCollectionShelves(shelfLabel, tracks, "${tracks.size} tempo & mood matched tracks")
+            }
             browseId.startsWith("local:mood:") -> {
                 val moodName = browseId.removePrefix("local:mood:")
                 val mood = TopPickMood.entries.firstOrNull { it.name == moodName } ?: TopPickMood.FEEL_GOOD

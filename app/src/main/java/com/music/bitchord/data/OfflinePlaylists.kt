@@ -237,6 +237,31 @@ object OfflinePlaylists {
         }.onFailure { DebugLog.w("BitChord", "Offline playlists not saved: ${it.message}") }
     }
 
+    fun exportRawJson(): String? {
+        if (!this::prefs.isInitialized) return null
+        val list = _playlists.value
+        return runCatching {
+            val array = JSONArray()
+            list.forEach { playlist ->
+                val songs = JSONArray()
+                playlist.songs.forEach { songs.put(it.toJson()) }
+                array.put(
+                    JSONObject()
+                        .put("id", playlist.id)
+                        .put("title", playlist.title)
+                        .put("songs", songs),
+                )
+            }
+            array.toString()
+        }.getOrNull()
+    }
+
+    fun importRawJson(raw: String?) {
+        if (raw.isNullOrBlank() || !this::prefs.isInitialized) return
+        prefs.edit().putString(KEY_PLAYLISTS, raw).apply()
+        synchronized(lock) { publish(load()) }
+    }
+
     private fun Song.toJson(): JSONObject = JSONObject().apply {
         put("videoId", videoId)
         put("title", title)

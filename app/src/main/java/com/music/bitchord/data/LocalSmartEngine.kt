@@ -95,6 +95,19 @@ object LocalSmartEngine {
         ).also { featureCache[videoId] = it }
     }
 
+    data class ArtistSonicProfile(
+        val avgBpm: Double,
+        val avgEnergy: Double?,
+        val avgVocals: Double,
+        val minorRatio: Double,
+        val analyzedCount: Int,
+    )
+
+    private data class EffectiveFeatures(
+        val features: AudioFeatures,
+        val isDirect: Boolean,
+    )
+
     private data class MoodProfile(
         val keywords: List<String>,
         val minBpm: Double,
@@ -102,7 +115,96 @@ object LocalSmartEngine {
         val preferLowVocals: Boolean = false,
         val preferHighEnergy: Boolean = false,
         val preferLowEnergy: Boolean = false,
+        val preferMinorKey: Boolean = false,
+        val preferMajorKey: Boolean = false,
     )
+
+    /** Extracts all unique artist credits (primary, featured, title credits) preserving order. */
+    fun allArtistCreditsOf(song: Song): List<String> {
+        val seen = HashSet<String>()
+        val result = ArrayList<String>(4)
+        fun addToken(raw: String) {
+            LocalDailyMixStore.splitArtistCredits(raw).forEach { token ->
+                val clean = token.trim()
+                if (clean.isNotBlank() && seen.add(clean.lowercase(Locale.ROOT))) {
+                    result.add(clean)
+                }
+            }
+        }
+        addToken(song.artist)
+        song.artists.forEach { addToken(it.name) }
+        TITLE_FEAT_REGEX.findAll(song.title).forEach { match ->
+            match.groupValues.getOrNull(1)?.let(::addToken)
+        }
+        return result
+    }
+
+    private fun isMinorKey(key: String): Boolean =
+        key.contains("minor", ignoreCase = true) ||
+            (key.isNotBlank() && key.trim().endsWith("m", ignoreCase = true) && !key.contains("maj", ignoreCase = true))
+
+    private fun isMajorKey(key: String): Boolean =
+        key.contains("major", ignoreCase = true) ||
+            (key.trim().let { KEY_INDEX.containsKey(it) && !it.endsWith("m", ignoreCase = true) })
+
+    private fun buildArtistProfiles(
+        allSongs: List<Song>,
+        store: AnalysisStore,
+        nowMs: Long,
+    ): Map<String, ArtistSonicProfile> {
+        val grouped = HashMap<String, MutableList<AudioFeatures>>()
+        for (song in allSongs) {
+            val f = featuresFor(store, song.videoId, nowMs) ?: continue
+            if (f.bpm <= 0.0) continue
+            val lead = LocalDailyMixStore.leadArtistOf(song.artist).lowercase(Locale.ROOT)
+            if (lead.isNotBlank()) {
+                grouped.getOrPut(lead) { ArrayList() }.add(f)
+            }
+        }
+        return grouped.mapValues { (_, list) ->
+            val avgBpm = list.map { it.bpm }.average()
+            val energies = list.mapNotNull { it.meanEnergy }
+            val avgEnergy = energies.takeIf { it.isNotEmpty() }?.average()
+            val avgVocals = list.map { it.vocalProbability }.average()
+            val keyTotal = list.count { it.key.isNotBlank() && it.keyConfidence >= 0.35 }.coerceAtLeast(1)
+            val minorRatio = list.count { it.keyConfidence >= 0.35 && isMinorKey(it.key) }.toDouble() / keyTotal
+            ArtistSonicProfile(
+                avgBpm = avgBpm,
+                avgEnergy = avgEnergy,
+                avgVocals = avgVocals,
+                minorRatio = minorRatio,
+                analyzedCount = list.size,
+            )
+        }
+    }
+
+    private fun effectiveFeaturesFor(
+        song: Song,
+        store: AnalysisStore,
+        profiles: Map<String, ArtistSonicProfile>,
+        nowMs: Long,
+    ): EffectiveFeatures? {
+        featuresFor(store, song.videoId, nowMs)?.let { direct ->
+            if (direct.bpm > 0.0 || direct.meanEnergy != null) {
+                return EffectiveFeatures(direct, isDirect = true)
+            }
+        }
+        val lead = LocalDailyMixStore.leadArtistOf(song.artist).lowercase(Locale.ROOT)
+        val profile = profiles[lead] ?: return null
+        val synthKey = if (profile.minorRatio >= 0.6) "A minor" else if (profile.minorRatio <= 0.3) "C major" else ""
+        return EffectiveFeatures(
+            features = AudioFeatures(
+                bpm = profile.avgBpm,
+                key = synthKey,
+                keyConfidence = 0.5,
+                vocalProbability = profile.avgVocals,
+                headEnergy = profile.avgEnergy,
+                tailEnergy = profile.avgEnergy,
+                meanEnergy = profile.avgEnergy,
+            ),
+            isDirect = false,
+        )
+    }
 
     private data class CandidateMeta(
         val song: Song,
@@ -134,6 +236,7 @@ object LocalSmartEngine {
             minBpm = 115.0,
             maxBpm = 200.0,
             preferHighEnergy = true,
+            preferMajorKey = mood == TopPickMood.PARTY,
         )
 
         TopPickMood.CHILL,
@@ -151,6 +254,7 @@ object LocalSmartEngine {
             ),
             minBpm = 72.0,
             maxBpm = 118.0,
+            preferMinorKey = mood == TopPickMood.AFTER_HOURS || mood == TopPickMood.ALONE_TIME,
         )
 
         TopPickMood.SLEEP,
@@ -167,6 +271,7 @@ object LocalSmartEngine {
             minBpm = 45.0,
             maxBpm = 105.0,
             preferLowEnergy = true,
+            preferMinorKey = mood == TopPickMood.FEELING_BLUE || mood == TopPickMood.HEARTBREAK || mood == TopPickMood.SLEEP,
         )
 
         TopPickMood.FOCUS,
@@ -196,6 +301,7 @@ object LocalSmartEngine {
             ),
             minBpm = 98.0,
             maxBpm = 136.0,
+            preferMajorKey = mood == TopPickMood.MORNING || mood == TopPickMood.FEEL_GOOD || mood == TopPickMood.SUMMERTIME,
         )
     }
 
@@ -216,9 +322,13 @@ object LocalSmartEngine {
         val profile = profileFor(mood)
         val nowMs = System.currentTimeMillis()
         val rng = Random(nowMs / 60_000L + mood.ordinal)
+        val artistProfiles = buildArtistProfiles(allSongs, store, nowMs)
 
         var analysisHits = 0
+        var inferredHits = 0
         var genreHits = 0
+
+        val featureBySongId = HashMap<String, AudioFeatures>(allSongs.size)
 
         val scored = allSongs.map { song ->
             var score = rng.nextDouble(0.0, 10.0)
@@ -236,10 +346,16 @@ object LocalSmartEngine {
                 score += 14.0
             }
 
-            val features = featuresFor(store, song.videoId, nowMs)
-            if (features != null) {
-                analysisHits++
-                score += scoreAnalysisForMood(features, profile)
+            val eff = effectiveFeaturesFor(song, store, artistProfiles, nowMs)
+            if (eff != null) {
+                featureBySongId[song.videoId] = eff.features
+                if (eff.isDirect) {
+                    analysisHits++
+                    score += scoreAnalysisForMood(eff.features, profile)
+                } else {
+                    inferredHits++
+                    score += scoreAnalysisForMood(eff.features, profile) * 0.55
+                }
             }
 
             if (song.videoId in likedIds) score += 8.0
@@ -251,13 +367,189 @@ object LocalSmartEngine {
             song to score
         }.sortedByDescending { it.second }
 
-        val selected = selectWithArtistCap(scored.map { it.first }, limit = limit, maxPerArtist = 3)
+        val pool = selectWithArtistCap(scored.map { it.first }, limit = minOf(allSongs.size, limit * 2), maxPerArtist = 3)
+        val selected = chainFlowOrder(pool, limit, featureBySongId)
         Log.i(
             TAG,
             "LocalSmartEngine.buildMoodQueue($mood): ${selected.size}/${allSongs.size} tracks " +
-                "(analysisHits=$analysisHits, genreHits=$genreHits)",
+                "(directDsp=$analysisHits, artistInferred=$inferredHits, genreHits=$genreHits)",
         )
         selected
+    }
+
+    /** Builds tempo, harmonic, and energy curated Explore playlists without touching network. */
+    suspend fun buildSonicVibeTracks(
+        context: Context,
+        vibeId: String,
+        limit: Int = 35,
+    ): List<Song> = withContext(Dispatchers.IO) {
+        val allSongs = LocalMediaRepository.getLocalMusic(context)
+        if (allSongs.isEmpty() || limit <= 0) return@withContext emptyList()
+
+        val store = analysisStore(context)
+        val nowMs = System.currentTimeMillis()
+        val artistProfiles = buildArtistProfiles(allSongs, store, nowMs)
+        val stats = runCatching { ListeningStats.allTrackEntriesSnapshot() }.getOrElse { emptyMap() }
+        val rng = Random(nowMs / 120_000L + vibeId.hashCode())
+        val featureBySongId = HashMap<String, AudioFeatures>()
+
+        val scored = allSongs.map { song ->
+            val genre = LocalMediaRepository.genreOf(song)?.lowercase(Locale.ROOT).orEmpty()
+            val text = "${song.title} ${song.albumName.orEmpty()} $genre".lowercase(Locale.ROOT)
+            val eff = effectiveFeaturesFor(song, store, artistProfiles, nowMs)
+            val f = eff?.features
+            if (f != null) featureBySongId[song.videoId] = f
+            val weight = if (eff?.isDirect == true) 1.0 else 0.55
+
+            var score = rng.nextDouble(0.0, 6.0)
+            when (vibeId.lowercase(Locale.ROOT)) {
+                "slow" -> {
+                    if (f != null && f.bpm in 40.0..92.0) score += 32.0 * weight
+                    if (f?.meanEnergy != null && f.meanEnergy <= 0.45) score += 10.0 * weight
+                    if (listOf("acoustic", "ballad", "ambient", "slow", "piano", "folk", "sleep").any { text.contains(it) }) score += 18.0
+                }
+                "groove" -> {
+                    if (f != null && f.bpm in 92.0..118.0) score += 32.0 * weight
+                    if (f?.meanEnergy != null && f.meanEnergy in 0.35..0.68) score += 10.0 * weight
+                    if (listOf("r&b", "rnb", "soul", "indie", "jazz", "lofi", "pop", "chill").any { text.contains(it) }) score += 16.0
+                }
+                "high" -> {
+                    if (f != null && f.bpm >= 120.0) score += 32.0 * weight
+                    if (f?.meanEnergy != null && f.meanEnergy >= 0.58) score += 12.0 * weight
+                    if (listOf("dance", "hip-hop", "hip hop", "rap", "trap", "rock", "electronic", "workout", "remix").any { text.contains(it) }) score += 18.0
+                }
+                "latenight" -> {
+                    if (f != null && f.keyConfidence >= 0.4 && isMinorKey(f.key)) score += 26.0 * weight
+                    if (f?.meanEnergy != null && f.meanEnergy <= 0.55) score += 10.0 * weight
+                    if (listOf("night", "late", "after", "dark", "chill", "r&b", "blues", "ambient").any { text.contains(it) }) score += 18.0
+                }
+                "instrumental" -> {
+                    if (f != null && f.vocalProbability <= 0.35) score += 34.0 * weight
+                    if (listOf("instrumental", "piano", "classical", "ambient", "score", "soundtrack", "lofi", "lo-fi").any { text.contains(it) }) score += 22.0
+                }
+            }
+            if ((findTrackStat(stats, song)?.plays ?: 0) > 0) score += 4.0
+            song to score
+        }.sortedByDescending { it.second }
+
+        val maxArtist = if (vibeId.equals("instrumental", ignoreCase = true)) 4 else 3
+        val pool = selectWithArtistCap(scored.map { it.first }, limit = minOf(allSongs.size, limit * 2), maxPerArtist = maxArtist)
+        chainFlowOrder(pool, limit, featureBySongId)
+    }
+
+    /** Finds other artists in the local library matching [artistName] by BPM, energy, vocals, genres, and collabs. */
+    suspend fun findSimilarLocalArtists(
+        context: Context,
+        artistName: String,
+        limit: Int = 10,
+    ): List<Pair<String, List<Song>>> = withContext(Dispatchers.IO) {
+        val allSongs = LocalMediaRepository.getLocalMusic(context)
+        if (allSongs.isEmpty()) return@withContext emptyList()
+
+        val targetLower = artistName.trim().lowercase(Locale.ROOT)
+        val store = analysisStore(context)
+        val nowMs = System.currentTimeMillis()
+        val profiles = buildArtistProfiles(allSongs, store, nowMs)
+
+        val songsByArtist = HashMap<String, MutableList<Song>>()
+        val genresByArtist = HashMap<String, MutableSet<String>>()
+        val collabPartners = HashSet<String>()
+
+        for (song in allSongs) {
+            val credits = allArtistCreditsOf(song)
+            val hasTarget = credits.any { it.lowercase(Locale.ROOT) == targetLower }
+            if (hasTarget) {
+                credits.forEach { c ->
+                    if (c.lowercase(Locale.ROOT) != targetLower) collabPartners.add(c.lowercase(Locale.ROOT))
+                }
+            }
+            val lead = credits.firstOrNull() ?: continue
+            val genre = LocalMediaRepository.genreOf(song)?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotBlank() }
+            songsByArtist.getOrPut(lead) { ArrayList() }.add(song)
+            if (genre != null) genresByArtist.getOrPut(lead.lowercase(Locale.ROOT)) { HashSet() }.add(genre)
+        }
+
+        val targetProfile = profiles[targetLower]
+        val targetGenres = genresByArtist[targetLower].orEmpty()
+
+        songsByArtist.entries
+            .filter { (name, list) -> name.lowercase(Locale.ROOT) != targetLower && list.size >= 2 }
+            .map { (name, songs) ->
+                val lower = name.lowercase(Locale.ROOT)
+                val p = profiles[lower]
+                var score = minOf(songs.size, 8) * 1.0
+                if (lower in collabPartners) score += 40.0
+
+                val theirGenres = genresByArtist[lower].orEmpty()
+                if (targetGenres.isNotEmpty() && theirGenres.isNotEmpty()) {
+                    val overlap = targetGenres.count { tg -> theirGenres.any { it.contains(tg) || tg.contains(it) } }
+                    score += overlap * 18.0
+                }
+                if (targetProfile != null && p != null) {
+                    val ratio = p.avgBpm / targetProfile.avgBpm
+                    score += when {
+                        abs(ratio - 1.0) <= 0.10 -> 28.0
+                        isBpmCompatible(targetProfile.avgBpm, p.avgBpm) -> 16.0
+                        else -> maxOf(-8.0, 12.0 - abs(p.avgBpm - targetProfile.avgBpm) * 0.4)
+                    }
+                    if (targetProfile.avgEnergy != null && p.avgEnergy != null) {
+                        score += (1.0 - abs(targetProfile.avgEnergy - p.avgEnergy)).coerceAtLeast(0.0) * 18.0
+                    }
+                    score += (1.0 - abs(targetProfile.avgVocals - p.avgVocals)).coerceAtLeast(0.0) * 10.0
+                }
+                Triple(name, songs, score)
+            }
+            .sortedByDescending { it.third }
+            .take(limit)
+            .map { it.first to it.second }
+    }
+
+    private fun chainFlowOrder(
+        pool: List<Song>,
+        limit: Int,
+        featuresMap: Map<String, AudioFeatures>,
+    ): List<Song> {
+        if (pool.size <= 2 || featuresMap.isEmpty()) return pool.take(limit)
+        val remaining = pool.toMutableList()
+        val ordered = ArrayList<Song>(minOf(limit, pool.size))
+        ordered.add(remaining.removeAt(0))
+        while (ordered.size < limit && remaining.isNotEmpty()) {
+            val prev = ordered.last()
+            val prevArtist = LocalDailyMixStore.leadArtistOf(prev.artist).lowercase(Locale.ROOT)
+            val prevFeatures = featuresMap[prev.videoId]
+            var bestIdx = 0
+            var bestFlow = Double.NEGATIVE_INFINITY
+            val inspectWindow = minOf(remaining.size, 16)
+            for (i in 0 until inspectWindow) {
+                val cand = remaining[i]
+                var flow = -(i * 1.2)
+                val candArtist = LocalDailyMixStore.leadArtistOf(cand.artist).lowercase(Locale.ROOT)
+                if (prevArtist.isNotBlank() && candArtist == prevArtist) flow -= 24.0
+                val candFeatures = featuresMap[cand.videoId]
+                if (prevFeatures != null && candFeatures != null && prevFeatures.bpm > 0 && candFeatures.bpm > 0) {
+                    val ratio = candFeatures.bpm / prevFeatures.bpm
+                    flow += when {
+                        abs(ratio - 1.0) <= 0.08 -> 18.0
+                        isBpmCompatible(prevFeatures.bpm, candFeatures.bpm) -> 10.0
+                        else -> -4.0
+                    }
+                    val pKey = trustedKey(prevFeatures)
+                    val cKey = trustedKey(candFeatures)
+                    if (pKey.isNotEmpty() && cKey.isNotEmpty() && harmonicallyCompatible(pKey, cKey)) {
+                        flow += 12.0
+                    }
+                    if (prevFeatures.tailEnergy != null && candFeatures.headEnergy != null) {
+                        flow += (1.0 - abs(prevFeatures.tailEnergy - candFeatures.headEnergy)).coerceAtLeast(0.0) * 8.0
+                    }
+                }
+                if (flow > bestFlow) {
+                    bestFlow = flow
+                    bestIdx = i
+                }
+            }
+            ordered.add(remaining.removeAt(bestIdx))
+        }
+        return ordered
     }
 
     /**
@@ -530,13 +822,17 @@ object LocalSmartEngine {
 
         val meanEnergy = features.meanEnergy
         if (profile.preferLowVocals && features.vocalProbability in 0.0..0.35) {
-            bonus += 6.0
+            bonus += 8.0
         }
         if (meanEnergy != null) {
-            if (profile.preferHighEnergy && meanEnergy >= 0.55) bonus += 5.0
-            if (profile.preferLowEnergy && meanEnergy <= 0.45) bonus += 5.0
+            if (profile.preferHighEnergy && meanEnergy >= 0.55) bonus += 6.0
+            if (profile.preferLowEnergy && meanEnergy <= 0.45) bonus += 6.0
         }
-        return bonus.coerceAtMost(30.0)
+        if (features.key.isNotBlank() && features.keyConfidence >= 0.45) {
+            if (profile.preferMinorKey && isMinorKey(features.key)) bonus += 9.0
+            if (profile.preferMajorKey && isMajorKey(features.key)) bonus += 9.0
+        }
+        return bonus.coerceAtMost(36.0)
     }
 
     private fun isBpmCompatible(seedBpm: Double, candBpm: Double): Boolean {

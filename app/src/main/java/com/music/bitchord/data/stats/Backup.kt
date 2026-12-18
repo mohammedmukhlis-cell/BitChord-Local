@@ -3,6 +3,8 @@ package com.music.bitchord.data.stats
 import android.content.Context
 import android.net.Uri
 import com.music.bitchord.BuildConfig
+import com.music.bitchord.data.LocalFavoritesStore
+import com.music.bitchord.data.OfflinePlaylists
 import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.data.settings.SearchHistory
 import kotlinx.coroutines.Dispatchers
@@ -56,7 +58,7 @@ object Backup {
 
     /** A suggested filename, dated so successive exports don't collide. */
     fun suggestedName(): String =
-        "bitchord-backup-${DateTimeFormatter.ofPattern("yyyy-MM-dd").format(
+        "bitchord-local-backup-${DateTimeFormatter.ofPattern("yyyy-MM-dd").format(
             Instant.now().atZone(ZoneId.systemDefault()),
         )}.json"
 
@@ -89,6 +91,8 @@ object Backup {
     @OptIn(ExperimentalSerializationApi::class)
     suspend fun writeTo(out: OutputStream, pretty: Boolean): Int = withContext(Dispatchers.IO) {
         val buckets = ListeningStats.exportAll()
+        val favorites = runCatching { LocalFavoritesStore.exportAll() }.getOrElse { emptyMap() }
+        val offlinePlaylists = runCatching { OfflinePlaylists.exportRawJson() }.getOrNull()
         val file = BackupFile(
             versionName = BuildConfig.VERSION_NAME,
             exportedAt = Instant.now().toString(),
@@ -96,6 +100,8 @@ object Backup {
                 PrefValue.of(value)?.let { key to it }
             }.toMap(),
             listening = buckets,
+            localFavorites = favorites,
+            offlinePlaylistsJson = offlinePlaylists,
         )
         (if (pretty) json else compactJson).encodeToStream(BackupFile.serializer(), file, out)
         out.flush()
@@ -134,6 +140,12 @@ object Backup {
 
         ListeningStats.importAll(file.listening)
         AppSettings.importPrefs(file.settings.mapValues { it.value.decoded() })
+        if (file.localFavorites.isNotEmpty()) {
+            runCatching { LocalFavoritesStore.importAll(file.localFavorites) }
+        }
+        if (!file.offlinePlaylistsJson.isNullOrBlank()) {
+            runCatching { OfflinePlaylists.importRawJson(file.offlinePlaylistsJson) }
+        }
         // Shares AppSettings' preference file, so it has already been
         // overwritten by the line above — it just doesn't know yet.
         SearchHistory.reload()
@@ -171,6 +183,8 @@ object Backup {
         val exportedAt: String = "",
         val settings: Map<String, PrefValue> = emptyMap(),
         val listening: List<StoredBucket> = emptyList(),
+        val localFavorites: Map<String, Long> = emptyMap(),
+        val offlinePlaylistsJson: String? = null,
     )
 
     /** One preference, with the type it has to be restored as. */

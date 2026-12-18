@@ -60,6 +60,8 @@ verify_invariants() {
   check_contains "app/src/main/java/com/music/bitchord/ui/MainViewModel.kt" "local:artist:" "MainViewModel offline artist page routing" || failed=1
   check_contains "app/src/main/java/com/music/bitchord/ui/MainViewModel.kt" "SearchSource.LIBRARY" "MainViewModel local search default" || failed=1
   check_contains "app/src/main/java/com/music/bitchord/data/AppUpdateChecker.kt" "mohammedmukhlis-cell/BitChord-Local" "AppUpdateChecker fork release repo" || failed=1
+  check_contains "app/src/main/java/com/music/bitchord/ui/screens/SettingsSheet.kt" "mohammedmukhlis-cell/BitChord-Local" "SettingsSheet fork GitHub link" || failed=1
+  check_contains "app/src/main/java/com/music/bitchord/ui/screens/SettingsSheet.kt" "Local-Centric BitChord" "SettingsSheet local tagline" || failed=1
 
   if [ "$failed" -ne 0 ]; then
     echo "BitChord Local invariant verification FAILED." >&2
