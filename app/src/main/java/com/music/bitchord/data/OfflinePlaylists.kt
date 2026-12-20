@@ -75,6 +75,10 @@ object OfflinePlaylists {
         this.likedTitle = likedTitle
         prefs = context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
         publish(load())
+        _playlists.value.firstOrNull { it.isLiked }?.songs
+            ?.forEach {
+                if (!LocalFavoritesStore.isLiked(it.videoId)) LocalFavoritesStore.setLiked(it.videoId, true)
+            }
         // Everything after what was just read, however soon it comes: a like
         // made before this collector is up is still the newest state when it is.
         val loaded = _playlists.value
@@ -106,6 +110,7 @@ object OfflinePlaylists {
                 playlist.copy(songs = if (nowLiked) listOf(song.stored()) + rest else rest)
             }
         }
+        LocalFavoritesStore.setLiked(song.videoId, nowLiked)
         return nowLiked
     }
 
@@ -144,6 +149,7 @@ object OfflinePlaylists {
                 playlist.copy(songs = if (playlist.isLiked) fresh + playlist.songs else playlist.songs + fresh)
             }
         }
+        if (LIKED_ID in ids) incoming.forEach { LocalFavoritesStore.setLiked(it.videoId, true) }
         return AddResult(added, alreadyThere)
     }
 
@@ -153,6 +159,7 @@ object OfflinePlaylists {
         mutate { list ->
             list.map { if (it.id == id) it.copy(songs = it.songs.filterNot { s -> s.localUri == key }) else it }
         }
+        if (id == LIKED_ID) LocalFavoritesStore.setLiked(song.videoId, false)
     }
 
     /** Liked is the app's, not the user's: it can't be renamed or deleted. */
@@ -203,20 +210,24 @@ object OfflinePlaylists {
 
     private fun load(): List<OfflinePlaylist> {
         val raw = prefs.getString(KEY_PLAYLISTS, null) ?: return emptyList()
-        return runCatching {
-            val array = JSONArray(raw)
-            (0 until array.length()).map { i ->
-                val obj = array.getJSONObject(i)
-                val songs = obj.getJSONArray("songs")
-                OfflinePlaylist(
-                    id = obj.getString("id"),
-                    title = obj.optString("title"),
-                    songs = (0 until songs.length()).mapNotNull { songFrom(songs.getJSONObject(it)) },
-                )
-            }
-        }.getOrElse {
-            DebugLog.w("BitChord", "Offline playlists unreadable: ${it.message}")
+        return try {
+            parseRawJson(raw)
+        } catch (error: Exception) {
+            DebugLog.w("BitChord", "Offline playlists unreadable: ${error.message}")
             emptyList()
+        }
+    }
+
+    private fun parseRawJson(raw: String): List<OfflinePlaylist> {
+        val array = JSONArray(raw)
+        return (0 until array.length()).map { i ->
+            val obj = array.getJSONObject(i)
+            val songs = obj.getJSONArray("songs")
+            OfflinePlaylist(
+                id = obj.getString("id"),
+                title = obj.optString("title"),
+                songs = (0 until songs.length()).mapNotNull { songFrom(songs.getJSONObject(it)) },
+            )
         }
     }
 
@@ -258,10 +269,22 @@ object OfflinePlaylists {
 
     fun importRawJson(raw: String?) {
         if (raw.isNullOrBlank() || !this::prefs.isInitialized) return
-        val validated = runCatching { JSONArray(raw).toString() }.getOrNull() ?: return
+        val imported = runCatching { parseRawJson(raw) }.getOrNull() ?: return
+        val validated = JSONArray().apply {
+            imported.forEach { playlist ->
+                val songs = JSONArray()
+                playlist.songs.forEach { songs.put(it.toJson()) }
+                put(
+                    JSONObject()
+                        .put("id", playlist.id)
+                        .put("title", playlist.title)
+                        .put("songs", songs),
+                )
+            }
+        }.toString()
         synchronized(lock) {
             prefs.edit().putString(KEY_PLAYLISTS, validated).apply()
-            publish(load())
+            publish(imported)
         }
     }
 
@@ -295,9 +318,9 @@ object OfflinePlaylists {
             albumName = obj.text("albumName"),
             localUri = uri,
             localPath = obj.text("localPath"),
-            localDateAddedSeconds = if (obj.has("added")) obj.getLong("added") else null,
-            localDateModifiedSeconds = if (obj.has("modified")) obj.getLong("modified") else null,
-            trackNumber = if (obj.has("track")) obj.getInt("track") else null,
+            localDateAddedSeconds = if (obj.has("added") && !obj.isNull("added")) obj.getLong("added") else null,
+            localDateModifiedSeconds = if (obj.has("modified") && !obj.isNull("modified")) obj.getLong("modified") else null,
+            trackNumber = if (obj.has("track") && !obj.isNull("track")) obj.getInt("track") else null,
         )
     }
 }

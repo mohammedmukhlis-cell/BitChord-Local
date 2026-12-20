@@ -48,7 +48,7 @@ def contributors(repo, token):
 
 def avatar(c, token):
     url = c["avatar_url"] + ("&" if "?" in c["avatar_url"] else "?") + f"s={AVATAR_PX}"
-    body, headers = get(url, token)
+    body, headers = get(url, "")
     mime = headers.get("Content-Type", "image/png").split(";")[0]
     return f"data:{mime};base64,{base64.b64encode(body).decode()}"
 

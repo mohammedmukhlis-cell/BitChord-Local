@@ -319,8 +319,14 @@ jobs:
           WEAR_APK=$(find wearos/build/outputs/apk/prod/release/ -name "*.apk" | head -n 1 || true)
           [ -n "$WEAR_APK" ] && [ -f "$WEAR_APK" ] && cp "$WEAR_APK" "dist/BitChord-Local-${RELEASE_TAG}_wearos.apk"
 
-          TV_APK=$(find tv/build/outputs/apk/prod/release/ -name "*.apk" | head -n 1 || true)
-          [ -n "$TV_APK" ] && [ -f "$TV_APK" ] && cp "$TV_APK" "dist/BitChordTV-${RELEASE_TAG}.apk"
+          TV_UNIVERSAL_APK=$(find tv/build/outputs/apk/prod/release/ -name "*universal*.apk" | head -n 1 || true)
+          TV_ARM64_APK=$(find tv/build/outputs/apk/prod/release/ -name "*arm64-v8a*.apk" | head -n 1 || true)
+          TV_ARMV7_APK=$(find tv/build/outputs/apk/prod/release/ -name "*armeabi-v7a*.apk" | head -n 1 || true)
+          TV_X86_64_APK=$(find tv/build/outputs/apk/prod/release/ -name "*x86_64*.apk" | head -n 1 || true)
+          [ -n "$TV_UNIVERSAL_APK" ] && [ -f "$TV_UNIVERSAL_APK" ] && cp "$TV_UNIVERSAL_APK" "dist/BitChordTV-${RELEASE_TAG}.apk"
+          [ -n "$TV_ARM64_APK" ] && [ -f "$TV_ARM64_APK" ] && cp "$TV_ARM64_APK" "dist/BitChordTV-${RELEASE_TAG}_arm64-v8a.apk"
+          [ -n "$TV_ARMV7_APK" ] && [ -f "$TV_ARMV7_APK" ] && cp "$TV_ARMV7_APK" "dist/BitChordTV-${RELEASE_TAG}_armeabi-v7a.apk"
+          [ -n "$TV_X86_64_APK" ] && [ -f "$TV_X86_64_APK" ] && cp "$TV_X86_64_APK" "dist/BitChordTV-${RELEASE_TAG}_x86_64.apk"
 
           ls -lh dist/
 
@@ -357,8 +363,8 @@ jobs:
           git push origin bitchord-local
           git branch -D "$TEMP_SYNC_BRANCH" || true
 
-          if ! git ls-remote --tags origin "refs/tags/${TARGET_TAG}" | grep -q "${TARGET_TAG}"; then
-            git tag -a "$TARGET_TAG" -m "Automated build synced with upstream ${TARGET_TAG}"
+          if [ -z "$(git ls-remote --tags origin "refs/tags/${TARGET_TAG}")" ]; then
+            git tag -fa "$TARGET_TAG" -m "Automated build synced with upstream ${TARGET_TAG}"
             git push origin "$TARGET_TAG"
           fi
         env:

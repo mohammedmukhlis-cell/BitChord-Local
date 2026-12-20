@@ -6,10 +6,9 @@ import com.music.bitchord.data.model.Song
 import java.io.File
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /**
@@ -33,8 +32,6 @@ object RemoteArtworkStore {
 
     private val memory = ConcurrentHashMap<String, String>()
     private val inFlight = ConcurrentHashMap<String, CompletableDeferred<String?>>()
-    private val claimed = ConcurrentHashMap.newKeySet<String>()
-    private val inFlightLock = Mutex()
 
     /**
      * A drawable art URI for [song]: its own thumbnail when it has one, else
@@ -49,23 +46,26 @@ object RemoteArtworkStore {
             memory[key] = it
             return it
         }
-        val job = inFlightLock.withLock {
-            inFlight.getOrPut(key) { CompletableDeferred() }
-        }
-        if (claimed.add(key)) {
+        val created = CompletableDeferred<String?>()
+        val existing = inFlight.putIfAbsent(key, created)
+        val job = existing ?: created
+        if (existing == null) {
             try {
                 job.complete(extractAndStore(appContext, song, key))
             } catch (e: Throwable) {
                 job.completeExceptionally(e)
                 throw e
             } finally {
-                claimed.remove(key)
-                inFlightLock.withLock {
-                    inFlight.remove(key, job)
-                }
+                inFlight.remove(key, job)
             }
         }
-        return runCatching { job.await() }.getOrNull()?.also { memory[key] = it }
+        return try {
+            job.await()?.also { memory[key] = it }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private suspend fun extractAndStore(context: Context, song: Song, key: String): String? =

@@ -2,6 +2,8 @@ package com.music.bitchord.data.backup
 
 import android.content.Context
 import com.music.bitchord.BuildConfig
+import com.music.bitchord.data.LocalFavoritesStore
+import com.music.bitchord.data.OfflinePlaylists
 import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.data.settings.SearchHistory
 import com.music.bitchord.data.stats.Backup
@@ -15,6 +17,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.time.YearMonth
 import java.util.UUID
 import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
@@ -57,6 +60,8 @@ data class DeviceManifest(
     val months: Map<String, String> = emptyMap(),
     /** That device's settings, restored only by restoring as it. */
     val settings: Map<String, Backup.PrefValue> = emptyMap(),
+    val localFavorites: Map<String, Long> = emptyMap(),
+    val offlinePlaylistsJson: String? = null,
 ) {
     companion object {
         const val SCHEMA = 1
@@ -130,6 +135,7 @@ object ReplaySync {
     private const val DEVICE_ID = "deviceId"
     private const val MONTH = "month"
     private const val SYNCED_DIR = "listening-synced"
+    private val deviceIdPattern = Regex("[A-Za-z0-9_-]{1,128}")
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -158,15 +164,24 @@ object ReplaySync {
     private class Listing(files: List<DriveApi.DriveFile>) {
         val manifests: Map<String, DriveApi.DriveFile> = files
             .filter { it.properties[KIND] == KIND_DEVICE }
-            .mapNotNull { file -> file.properties[DEVICE_ID]?.let { it to file } }
+            .mapNotNull { file ->
+                file.properties[DEVICE_ID]
+                    ?.takeIf(::isValidDeviceId)
+                    ?.let { it to file }
+            }
             .toMap()
 
         /** Device → month → file. */
         val months: Map<String, Map<String, DriveApi.DriveFile>> = files
             .filter { it.properties[KIND] == KIND_REPLAY }
-            .groupBy { it.properties[DEVICE_ID].orEmpty() }
+            .filter { isValidDeviceId(it.properties[DEVICE_ID].orEmpty()) }
+            .groupBy { it.properties.getValue(DEVICE_ID) }
             .filterKeys { it.isNotEmpty() }
-            .mapValues { (_, list) -> list.mapNotNull { f -> f.properties[MONTH]?.let { it to f } }.toMap() }
+            .mapValues { (_, list) ->
+                list.mapNotNull { f ->
+                    f.properties[MONTH]?.takeIf(::isCanonicalMonth)?.let { it to f }
+                }.toMap()
+            }
     }
 
     private suspend fun readManifest(token: String, file: DriveApi.DriveFile): DeviceManifest =
@@ -268,6 +283,8 @@ object ReplaySync {
                 versionName = BuildConfig.VERSION_NAME,
                 months = hashes,
                 settings = AppSettings.exportPrefs().mapNotNull { (k, v) -> Backup.PrefValue.of(v)?.let { k to it } }.toMap(),
+                localFavorites = LocalFavoritesStore.exportAll(),
+                offlinePlaylistsJson = OfflinePlaylists.exportRawJson(),
             )
             val written = DriveApi.put(
                 token = token,
@@ -382,6 +399,8 @@ object ReplaySync {
         }
         ListeningStats.importAll(combined)
         AppSettings.importPrefs(manifest.settings.mapValues { it.value.decoded() })
+        LocalFavoritesStore.importAll(manifest.localFavorites)
+        OfflinePlaylists.importRawJson(manifest.offlinePlaylistsJson)
         SearchHistory.reload()
 
         // What is in Drive for this partition is exactly what came down, so
@@ -433,6 +452,7 @@ object ReplaySync {
         File(syncedDir(context), "$month.json").takeIf { it.exists() }?.let { BucketMath.hash(it.readBytes()) }
 
     private fun writeSynced(context: Context, month: String, bytes: ByteArray) {
+        require(isCanonicalMonth(month)) { "Not a canonical month: $month" }
         val dir = syncedDir(context).apply { mkdirs() }
         val temporary = File(dir, "$month.json.tmp")
         temporary.writeBytes(bytes)
@@ -449,4 +469,9 @@ object ReplaySync {
         ByteArrayOutputStream().also { out -> GZIPOutputStream(out).use { it.write(bytes) } }.toByteArray()
 
     private fun gunzip(bytes: ByteArray): ByteArray = GZIPInputStream(bytes.inputStream()).use { it.readBytes() }
+
+    private fun isValidDeviceId(deviceId: String): Boolean = deviceIdPattern.matches(deviceId)
+
+    private fun isCanonicalMonth(month: String): Boolean =
+        runCatching { YearMonth.parse(month).toString() == month }.getOrDefault(false)
 }

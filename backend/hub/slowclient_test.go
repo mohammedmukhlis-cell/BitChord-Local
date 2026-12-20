@@ -111,6 +111,7 @@ func TestSlowClientDoesNotStopItsOwnParty(t *testing.T) {
 		if err != nil {
 			return
 		}
+
 		serverConns <- conn
 		<-r.Context().Done()
 	}))
@@ -153,5 +154,25 @@ func TestSlowClientDoesNotStopItsOwnParty(t *testing.T) {
 		t.Logf("the healthy member of the same party was written to at %v", at.Format("15:04:05.000"))
 	case <-time.After(2 * time.Second):
 		t.Fatal("a blocked member stopped its own party from being written to")
+	}
+}
+
+func TestDetachOnlyRemovesCurrentSocket(t *testing.T) {
+	h := NewHub()
+	first := &SafeConn{}
+	second := &SafeConn{}
+	h.sockets["AAAAAA"] = map[string]*SafeConn{"member": second}
+
+	if h.Detach("AAAAAA", "member", first) {
+		t.Fatal("detaching a replaced socket should report false")
+	}
+	if got := h.MembersOnline("AAAAAA"); len(got) != 1 || got[0] != "member" {
+		t.Fatalf("replaced socket removed active member: %v", got)
+	}
+	if !h.Detach("AAAAAA", "member", second) {
+		t.Fatal("detaching the current socket should report true")
+	}
+	if got := h.MembersOnline("AAAAAA"); len(got) != 0 {
+		t.Fatalf("active socket was not removed: %v", got)
 	}
 }

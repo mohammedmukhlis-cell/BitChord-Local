@@ -12,7 +12,7 @@ jobs:
     if: >-
       !github.event.issue.pull_request &&
       startsWith(github.event.comment.body, '/close') &&
-      contains(fromJSON('["kushagrasinghx", "Galaxyyss"]'), github.event.comment.user.login)
+      github.event.comment.user.login == 'mohammedmukhlis-cell'
     runs-on: ubuntu-latest
     steps:
       - name: Close the issue

@@ -23,7 +23,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 object LocalMediaRepository {
 
@@ -34,23 +34,35 @@ object LocalMediaRepository {
     // Protected by a Mutex so concurrent callers (ViewModel, home shelves, daily
     // mixes) all block on the first scan and then read the shared result — instead
     // of each running their own full query in parallel.
-    @Volatile private var cachedMusic: List<Song>? = null
+    private data class CacheKey(
+        val generation: Long,
+        val filterNonMusic: Boolean,
+        val treeUri: String,
+    )
+
+    private data class MusicCache(
+        val key: CacheKey,
+        val songs: List<Song>,
+        val genres: Map<String, String>,
+        val paths: Map<String, String>,
+    )
+
+    private val cacheGeneration = AtomicLong()
+    @Volatile private var cachedMusic: MusicCache? = null
     private val cacheMutex = Mutex()
-    private val genreByUri = ConcurrentHashMap<String, String>()
-    private val pathByUri = ConcurrentHashMap<String, String>()
 
     /** Invalidates the in-memory cache (call after the user grants storage permission). */
     fun invalidateCache() {
+        cacheGeneration.incrementAndGet()
         cachedMusic = null
-        genreByUri.clear()
-        pathByUri.clear()
+        LocalDailyMixStore.invalidateCache()
     }
 
     /** O(1) genre lookup populated during MediaStore scans on Android 11+. */
-    fun genreOf(song: Song): String? = song.localUri?.let { genreByUri[it] }
+    fun genreOf(song: Song): String? = song.localUri?.let { cachedMusic?.genres?.get(it) }
 
     /** O(1) file path lookup populated during MediaStore scans. */
-    fun pathOf(uri: String): String? = pathByUri[uri]
+    fun pathOf(uri: String): String? = cachedMusic?.paths?.get(uri)
 
     // `mp4` only ever reaches this list as an audio row — MediaStore files a
     // video .mp4 under Video, not Audio — so it is the audio-only MP4s Dolby
@@ -223,24 +235,43 @@ object LocalMediaRepository {
             return@withContext extraLocalMusic?.invoke(context, emptyList()) ?: emptyList()
         }
 
-        // Return cached result if available — avoids duplicate MediaStore queries
-        // from concurrent callers (home shelves, daily mixes, library) on each launch.
-        cachedMusic?.let { return@withContext it }
+        var resolved: List<Song>? = null
+        while (resolved == null) {
+            val key = currentCacheKey()
+            cachedMusic?.takeIf { it.key == key }?.let { return@withContext it.songs }
 
-        val result = cacheMutex.withLock {
-            // Double-checked: another coroutine may have populated the cache while
-            // this one was waiting on the lock.
-            cachedMusic ?: run {
-                val songs = queryMediaStore(context)
-                cachedMusic = songs
-                songs
+            val result = cacheMutex.withLock {
+                if (currentCacheKey() != key) return@withLock null
+                cachedMusic?.takeIf { it.key == key }?.let { return@withLock it.songs }
+
+                val genres = HashMap<String, String>()
+                val paths = HashMap<String, String>()
+                val songs = queryMediaStore(context, key, genres, paths)
+                if (currentCacheKey() != key) {
+                    null
+                } else {
+                    cachedMusic = MusicCache(key, songs, genres.toMap(), paths.toMap())
+                    songs
+                }
             }
+            resolved = result
         }
-        result
+        resolved
     }
 
+    private fun currentCacheKey() = CacheKey(
+        generation = cacheGeneration.get(),
+        filterNonMusic = AppSettings.filterNonMusicAudio.value,
+        treeUri = AppSettings.localMusicFolderUri.value,
+    )
+
     /** Raw MediaStore query — called only by [getLocalMusic] under the cache lock. */
-    private suspend fun queryMediaStore(context: Context): List<Song> = withContext(Dispatchers.IO) {
+    private suspend fun queryMediaStore(
+        context: Context,
+        key: CacheKey,
+        genres: MutableMap<String, String>,
+        paths: MutableMap<String, String>,
+    ): List<Song> = withContext(Dispatchers.IO) {
         val songs = mutableListOf<Song>()
         // This scan runs over every audio file on the device, which includes
         // whatever this app has downloaded into Music/BitChord alongside
@@ -253,7 +284,7 @@ object LocalMediaRepository {
         // here really are just local files with nothing to sync.
         val videoIdByUri = Downloads.saved.value.entries.associate { (id, uri) -> uri to id }
 
-        val filterNonMusic = AppSettings.filterNonMusicAudio.value
+        val filterNonMusic = key.filterNonMusic
         val selection = if (filterNonMusic) {
             buildString {
                 append("${MediaStore.Audio.Media.IS_MUSIC} != 0")
@@ -294,7 +325,7 @@ object LocalMediaRepository {
             )?.use { cursor ->
                 val columns = AudioColumns(cursor)
                 // Parsed once for the scan rather than once per row.
-                val treeUri = AppSettings.localMusicFolderUri.value
+                val treeUri = key.treeUri
                 val chosen = if (treeUri.isBlank()) null else selectedFolder(treeUri)
                 while (cursor.moveToNext()) {
                     val displayName = cursor.getString(columns.displayName).orEmpty()
@@ -304,7 +335,7 @@ object LocalMediaRepository {
                     if (filterNonMusic && !isEligibleLocalMusic(durationMs, displayName, path)) continue
                     if (treeUri.isNotBlank() && !isInFolder(path, chosen)) continue
 
-                    songs.add(columns.song(cursor, videoIdByUri))
+                    songs.add(columns.song(cursor, videoIdByUri, genres, paths))
                 }
             }
         }.onFailure { Log.w(TAG, "Failed scanning device local music: ${it.message}") }
@@ -352,17 +383,22 @@ object LocalMediaRepository {
             -1
         }
 
-        fun song(cursor: Cursor, videoIdByUri: Map<String, String>): Song {
+        fun song(
+            cursor: Cursor,
+            videoIdByUri: Map<String, String>,
+            genres: MutableMap<String, String>,
+            paths: MutableMap<String, String>,
+        ): Song {
             val rowId = cursor.getLong(id)
             val name = cursor.getString(displayName).orEmpty()
             val durationMs = cursor.getLong(duration)
             val contentUri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, rowId).toString()
             val path = cursor.getString(data)?.takeIf { it.isNotBlank() }
             if (path != null) {
-                pathByUri[contentUri] = path
+                paths[contentUri] = path
             }
             if (genre >= 0) {
-                cursor.getString(genre).cleanTag()?.let { genreByUri[contentUri] = it }
+                cursor.getString(genre).cleanTag()?.let { genres[contentUri] = it }
             }
             val songTitle = cursor.getString(title).cleanTag()?.removeAudioExtension()
                 ?: name.substringBeforeLast('.').takeIf { it.isNotBlank() }
@@ -492,7 +528,7 @@ object LocalMediaRepository {
         resolver.query(target, AUDIO_PROJECTION, selection, args, null)?.use { cursor ->
             if (!cursor.moveToFirst()) return@use null
             val videoIdByUri = Downloads.saved.value.entries.associate { (id, saved) -> saved to id }
-            AudioColumns(cursor).song(cursor, videoIdByUri)
+            AudioColumns(cursor).song(cursor, videoIdByUri, mutableMapOf(), mutableMapOf())
         }
     }.getOrNull()
 

@@ -6,20 +6,22 @@ import com.music.bitchord.data.YtMusicRepository
 import com.music.bitchord.data.model.SearchFilter
 import com.music.bitchord.data.model.SearchResult
 import com.music.bitchord.data.model.Song
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.BufferedReader
-import java.io.InputStreamReader
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
+import java.io.OutputStreamWriter
 import java.io.PrintWriter
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLDecoder
+import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.concurrent.atomic.AtomicBoolean
 
 data class TvRemoteStatus(
@@ -35,10 +37,14 @@ object TvAuthServer {
 
     private const val TAG = "TvAuthServer"
     private const val DEFAULT_PORT = 8765
+    private const val MAX_REQUEST_BODY_BYTES = 64 * 1024
+    private const val MAX_REQUEST_LINE_BYTES = 8 * 1024
+    private const val MAX_HEADER_BYTES = 16 * 1024
+    private const val SOCKET_TIMEOUT_MS = 10_000
 
     private var serverSocket: ServerSocket? = null
     private val isRunning = AtomicBoolean(false)
-    private val scope = CoroutineScope(Dispatchers.IO)
+    @Volatile private var pairingToken = ""
 
     // Remote callbacks
     var statusProvider: (() -> TvRemoteStatus)? = null
@@ -82,6 +88,8 @@ object TvAuthServer {
 
         val ip = getLocalIpAddress() ?: return@withContext null
         try {
+            pairingToken = ByteArray(32).also { SecureRandom().nextBytes(it) }
+                .joinToString("") { byte -> "%02x".format(byte) }
             val socket = try {
                 ServerSocket(DEFAULT_PORT)
             } catch (_: Exception) {
@@ -111,6 +119,7 @@ object TvAuthServer {
 
     fun stop() {
         isRunning.set(false)
+        pairingToken = ""
         try {
             serverSocket?.close()
         } catch (_: Exception) {}
@@ -120,35 +129,95 @@ object TvAuthServer {
     private fun handleClient(client: Socket, onCookieReceived: ((String) -> Unit)?) {
         Thread {
             try {
-                val reader = BufferedReader(InputStreamReader(client.getInputStream()))
-                val writer = PrintWriter(client.getOutputStream(), true)
+                client.soTimeout = SOCKET_TIMEOUT_MS
+                val input = BufferedInputStream(client.getInputStream())
+                val writer = PrintWriter(OutputStreamWriter(client.getOutputStream(), Charsets.UTF_8), true)
 
-                val requestLine = reader.readLine() ?: return@Thread
+                val requestLine = readHttpLine(input, MAX_REQUEST_LINE_BYTES)
+                    ?: return@Thread
                 val parts = requestLine.split(" ")
-                val method = parts.getOrNull(0) ?: "GET"
-                val rawPath = parts.getOrNull(1) ?: "/"
+                if (parts.size < 2) {
+                    sendErrorResponse(writer, 400, "Bad Request")
+                    return@Thread
+                }
+                val method = parts[0]
+                val rawPath = parts[1]
                 val path = rawPath.substringBefore("?")
                 val query = if (rawPath.contains("?")) rawPath.substringAfter("?") else ""
 
                 var contentLength = 0
-                var line: String?
-                while (reader.readLine().also { line = it } != null) {
-                    if (line.isNullOrBlank()) break
-                    if (line!!.startsWith("Content-Length:", ignoreCase = true)) {
-                        contentLength = line!!.substringAfter(":").trim().toIntOrNull() ?: 0
+                var hasContentLength = false
+                var headerPairingToken: String? = null
+                var headerBytes = 0
+                var line = readHttpLine(input, MAX_REQUEST_LINE_BYTES)
+                while (line != null && line.isNotEmpty()) {
+                    headerBytes += line.toByteArray(Charsets.UTF_8).size + 2
+                    if (headerBytes > MAX_HEADER_BYTES) {
+                        sendErrorResponse(writer, 431, "Request Header Fields Too Large")
+                        return@Thread
                     }
+                    val separator = line.indexOf(':')
+                    if (separator <= 0) {
+                        sendErrorResponse(writer, 400, "Bad Request")
+                        return@Thread
+                    }
+                    val name = line.substring(0, separator).trim()
+                    val value = line.substring(separator + 1).trim()
+                    if (name.equals("Content-Length", ignoreCase = true)) {
+                        if (hasContentLength) {
+                            sendErrorResponse(writer, 400, "Bad Request")
+                            return@Thread
+                        }
+                        val parsed = value.toIntOrNull()
+                        if (parsed == null || parsed < 0 || parsed > MAX_REQUEST_BODY_BYTES) {
+                            sendErrorResponse(writer, if (parsed != null && parsed > MAX_REQUEST_BODY_BYTES) 413 else 400,
+                                if (parsed != null && parsed > MAX_REQUEST_BODY_BYTES) "Payload Too Large" else "Bad Request")
+                            return@Thread
+                        }
+                        contentLength = parsed
+                        hasContentLength = true
+                    } else if (name.equals("X-Pairing-Token", ignoreCase = true)) {
+                        if (headerPairingToken != null) {
+                            sendErrorResponse(writer, 400, "Bad Request")
+                            return@Thread
+                        }
+                        headerPairingToken = value
+                    } else if (name.equals("Transfer-Encoding", ignoreCase = true)) {
+                        sendErrorResponse(writer, 400, "Bad Request")
+                        return@Thread
+                    }
+                    line = readHttpLine(input, MAX_REQUEST_LINE_BYTES)
                 }
 
-                var requestBody = ""
+                if (line == null) {
+                    sendErrorResponse(writer, 400, "Bad Request")
+                    return@Thread
+                }
+                val bodyBytes = ByteArray(contentLength)
                 if (contentLength > 0) {
-                    val bodyChars = CharArray(contentLength)
                     var read = 0
                     while (read < contentLength) {
-                        val count = reader.read(bodyChars, read, contentLength - read)
-                        if (count <= 0) break
+                        val count = input.read(bodyBytes, read, contentLength - read)
+                        if (count <= 0) {
+                            sendErrorResponse(writer, 400, "Bad Request")
+                            return@Thread
+                        }
                         read += count
                     }
-                    requestBody = String(bodyChars)
+                }
+                val requestBody = bodyBytes.toString(Charsets.UTF_8)
+
+                val stateChanging = (path == "/api/action" || path == "/api/play" || path == "/submit")
+                if (stateChanging && method != "POST") {
+                    sendErrorResponse(writer, 405, "Method Not Allowed")
+                    return@Thread
+                }
+                if (stateChanging) {
+                    val formToken = parseFormParam(requestBody, "pairingToken")
+                    if (!isValidPairingToken(headerPairingToken ?: formToken)) {
+                        sendErrorResponse(writer, 403, "Forbidden")
+                        return@Thread
+                    }
                 }
 
                 when {
@@ -195,23 +264,23 @@ object TvAuthServer {
                         if (q.isBlank()) {
                             sendJsonResponse(writer, "[]")
                         } else {
-                            scope.launch {
-                                val results = YtMusicRepository.search(q, SearchFilter.SONGS).getOrDefault(emptyList())
-                                val arr = JSONArray()
-                                results.take(15).forEach { item ->
-                                    val song = (item as? SearchResult.Track)?.song
-                                    if (song != null) {
-                                        val itemObj = JSONObject().apply {
-                                            put("videoId", song.videoId)
-                                            put("title", song.title)
-                                            put("subtitle", song.artist)
-                                            put("thumbnailUrl", song.thumbnailUrl ?: "")
-                                        }
-                                        arr.put(itemObj)
-                                    }
-                                }
-                                sendJsonResponse(writer, arr.toString())
+                            val results = runBlocking(Dispatchers.IO) {
+                                YtMusicRepository.search(q, SearchFilter.SONGS).getOrDefault(emptyList())
                             }
+                            val arr = JSONArray()
+                            results.take(15).forEach { item ->
+                                val song = (item as? SearchResult.Track)?.song
+                                if (song != null) {
+                                    val itemObj = JSONObject().apply {
+                                        put("videoId", song.videoId)
+                                        put("title", song.title)
+                                        put("subtitle", song.artist)
+                                        put("thumbnailUrl", song.thumbnailUrl ?: "")
+                                    }
+                                    arr.put(itemObj)
+                                }
+                            }
+                            sendJsonResponse(writer, arr.toString())
                         }
                     }
 
@@ -242,12 +311,12 @@ object TvAuthServer {
 
                     // 6. Mobile Web Remote Control Page (/remote)
                     path == "/remote" -> {
-                        sendHtmlResponse(writer, getRemoteControlHtml())
+                        sendHtmlResponse(writer, getRemoteControlHtml(pairingToken))
                     }
 
                     // 7. Default Landing & Auth Page (/)
                     else -> {
-                        sendHtmlResponse(writer, getAuthHtml())
+                        sendHtmlResponse(writer, getAuthHtml(pairingToken = pairingToken))
                     }
                 }
             } catch (e: Exception) {
@@ -261,8 +330,8 @@ object TvAuthServer {
     private fun sendJsonResponse(writer: PrintWriter, json: String) {
         writer.print("HTTP/1.1 200 OK\r\n")
         writer.print("Content-Type: application/json; charset=utf-8\r\n")
-        writer.print("Access-Control-Allow-Origin: *\r\n")
-        writer.print("Content-Length: ${json.toByteArray().size}\r\n")
+        writer.print("Cache-Control: no-store\r\n")
+        writer.print("Content-Length: ${json.toByteArray(Charsets.UTF_8).size}\r\n")
         writer.print("\r\n")
         writer.print(json)
         writer.flush()
@@ -271,10 +340,45 @@ object TvAuthServer {
     private fun sendHtmlResponse(writer: PrintWriter, html: String) {
         writer.print("HTTP/1.1 200 OK\r\n")
         writer.print("Content-Type: text/html; charset=utf-8\r\n")
-        writer.print("Content-Length: ${html.toByteArray().size}\r\n")
+        writer.print("Cache-Control: no-store\r\n")
+        writer.print("Content-Length: ${html.toByteArray(Charsets.UTF_8).size}\r\n")
         writer.print("\r\n")
         writer.print(html)
         writer.flush()
+    }
+
+    private fun sendErrorResponse(writer: PrintWriter, status: Int, reason: String) {
+        val body = reason.toByteArray(Charsets.UTF_8)
+        writer.print("HTTP/1.1 $status $reason\r\n")
+        writer.print("Content-Type: text/plain; charset=utf-8\r\n")
+        writer.print("Connection: close\r\n")
+        writer.print("Content-Length: ${body.size}\r\n\r\n")
+        writer.print(reason)
+        writer.flush()
+    }
+
+    private fun readHttpLine(input: BufferedInputStream, maxBytes: Int): String? {
+        val bytes = ByteArrayOutputStream()
+        while (bytes.size() <= maxBytes) {
+            val next = input.read()
+            if (next < 0) return if (bytes.size() == 0) null else throw IllegalArgumentException("Incomplete HTTP line")
+            if (next == '\n'.code) {
+                val line = bytes.toByteArray()
+                val length = if (line.isNotEmpty() && line.last() == '\r'.code.toByte()) line.size - 1 else line.size
+                return line.copyOf(length).toString(Charsets.UTF_8)
+            }
+            bytes.write(next)
+        }
+        throw IllegalArgumentException("HTTP line too long")
+    }
+
+    private fun isValidPairingToken(candidate: String?): Boolean {
+        val expected = pairingToken
+        if (expected.isEmpty() || candidate.isNullOrEmpty()) return false
+        return MessageDigest.isEqual(
+            expected.toByteArray(Charsets.UTF_8),
+            candidate.toByteArray(Charsets.UTF_8),
+        )
     }
 
     private fun parseFormParam(body: String, param: String): String? {
@@ -322,7 +426,7 @@ object TvAuthServer {
     // HTML Templates: Apple TV Mobile Remote & Google Sign-In Pages
     // ─────────────────────────────────────────────────────────────────────────
 
-    private fun getRemoteControlHtml(): String = """
+    private fun getRemoteControlHtml(pairingToken: String): String = """
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -409,6 +513,7 @@ body { background: #08080B; color: #FFF; font-family: -apple-system, BlinkMacSys
 </div>
 
 <script>
+const pairingToken = '$pairingToken';
 let dur = 0;
 function fmtTime(ms) {
   if (ms <= 0) return "0:00";
@@ -431,7 +536,7 @@ function updateStatus() {
   }).catch(() => {});
 }
 function sendAction(act, extra = '') {
-  fetch('/api/action?action=' + act + extra, { method: 'POST' });
+  fetch('/api/action?action=' + act + extra, { method: 'POST', headers: { 'X-Pairing-Token': pairingToken } });
   setTimeout(updateStatus, 150);
 }
 function handleSeek(e) {
@@ -445,14 +550,37 @@ function searchMusic() {
   if (!q) return;
   fetch('/api/search?q=' + encodeURIComponent(q)).then(r => r.json()).then(items => {
     let container = document.getElementById('sResults');
-    container.innerHTML = '';
+    while (container.firstChild) container.removeChild(container.firstChild);
     items.forEach(item => {
       let div = document.createElement('div');
       div.className = 'result-item';
-      div.innerHTML = '<img class="result-thumb" src="' + (item.thumbnailUrl || '') + '" /><div class="result-text"><div class="result-title">' + item.title + '</div><div class="result-sub">' + item.subtitle + '</div></div>';
+      let image = document.createElement('img');
+      image.className = 'result-thumb';
+      if (item.thumbnailUrl) {
+        try {
+          let thumbnail = new URL(item.thumbnailUrl, window.location.href);
+          if (thumbnail.protocol === 'http:' || thumbnail.protocol === 'https:') image.src = thumbnail.href;
+        } catch (_) {}
+      }
+      let text = document.createElement('div');
+      text.className = 'result-text';
+      let title = document.createElement('div');
+      title.className = 'result-title';
+      title.textContent = item.title || '';
+      let subtitle = document.createElement('div');
+      subtitle.className = 'result-sub';
+      subtitle.textContent = item.subtitle || '';
+      text.appendChild(title);
+      text.appendChild(subtitle);
+      div.appendChild(image);
+      div.appendChild(text);
       div.onclick = () => {
-        fetch('/api/play?videoId=' + encodeURIComponent(item.videoId) + '&title=' + encodeURIComponent(item.title) + '&artist=' + encodeURIComponent(item.subtitle) + '&thumbnailUrl=' + encodeURIComponent(item.thumbnailUrl), { method: 'POST' });
-        container.innerHTML = '<div style="padding:10px;text-align:center;color:#00E5FF;">Playing ' + item.title + ' on TV!</div>';
+        fetch('/api/play?videoId=' + encodeURIComponent(item.videoId) + '&title=' + encodeURIComponent(item.title) + '&artist=' + encodeURIComponent(item.subtitle) + '&thumbnailUrl=' + encodeURIComponent(item.thumbnailUrl), { method: 'POST', headers: { 'X-Pairing-Token': pairingToken } });
+        let message = document.createElement('div');
+        message.style.cssText = 'padding:10px;text-align:center;color:#00E5FF;';
+        message.textContent = 'Playing ' + (item.title || '') + ' on TV!';
+        while (container.firstChild) container.removeChild(container.firstChild);
+        container.appendChild(message);
       };
       container.appendChild(div);
     });
@@ -465,7 +593,7 @@ updateStatus();
 </html>
 """.trimIndent()
 
-    private fun getAuthHtml(error: String? = null): String = """
+    private fun getAuthHtml(error: String? = null, pairingToken: String = this.pairingToken): String = """
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -509,6 +637,7 @@ textarea { width: 100%; height: 90px; background: rgba(0,0,0,0.5); border: 1px s
   <p style="font-size: 13px; color: #AAA; line-height: 1.4;">Paste your YouTube Music session cookie / headers to immediately log in on TV:</p>
   ${if (error != null) "<div style='color:#FF375F;font-size:13px;margin-top:8px;'>$error</div>" else ""}
   <form action="/submit" method="POST">
+    <input type="hidden" name="pairingToken" value="$pairingToken" />
     <textarea name="cookie" placeholder="Paste SAPISID / Session Cookie here..."></textarea>
     <button type="submit" class="btn-primary">Connect Account to TV</button>
   </form>

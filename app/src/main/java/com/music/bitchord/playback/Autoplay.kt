@@ -105,6 +105,14 @@ suspend fun loadAutoplayTracks(
     limit: Int = MAX_QUEUED_AUTOPLAY,
     context: Context? = null,
 ): Result<List<Song>> {
+    val localSeed = seedSong.videoId.startsWith("content://") ||
+        seedSong.videoId.startsWith("file://") ||
+        seedSong.videoId.startsWith("webdav:") ||
+        seedSong.videoId.startsWith("smb:")
+    if (localSeed) {
+        if (context == null) return Result.success(emptyList())
+        return Result.success(LocalSmartEngine.buildLocalAutoplayQueue(context, existing, seedSong, limit))
+    }
     if (context != null && (AppSettings.localModeEnabled.value || seedSong.localUri != null)) {
         val localTracks = LocalSmartEngine.buildLocalAutoplayQueue(context, existing, seedSong, limit)
         if (localTracks.isNotEmpty()) return Result.success(localTracks)

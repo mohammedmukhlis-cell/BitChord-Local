@@ -5,12 +5,19 @@ import com.music.bitchord.data.model.Song
 import com.music.bitchord.data.stats.ListeningStats
 import com.music.bitchord.data.stats.ReplayPeriod
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
 import java.time.LocalDate
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.random.Random
 
 data class DailyMix(
@@ -37,6 +44,10 @@ object LocalDailyMixStore {
     @Volatile private var cachedMixes: List<DailyMix>? = null
     @Volatile private var cachedEpochDay: Long = -1L
     @Volatile private var cacheFile: File? = null
+    private val generationMutex = Mutex()
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val cacheGeneration = AtomicLong()
+    private val cacheLock = Any()
 
     /** Splits an artist credit string into individual normalized artist names. */
     fun splitArtistCredits(rawArtist: String): List<String> {
@@ -56,17 +67,27 @@ object LocalDailyMixStore {
     fun leadArtistOf(rawArtist: String): String = splitArtistCredits(rawArtist).firstOrNull().orEmpty()
 
     fun invalidateCache() {
-        cachedMixes = null
-        cachedEpochDay = -1L
-        runCatching { cacheFile?.delete() }
+        val file = synchronized(cacheLock) {
+            cacheGeneration.incrementAndGet()
+            cachedMixes = null
+            cachedEpochDay = -1L
+            cacheFile.also { cacheFile = null }
+        }
+        ioScope.launch {
+            if (file?.exists() == true && !file.delete()) {
+                DebugLog.w("BitChord", "Could not delete the stale daily mix cache")
+            }
+        }
     }
 
     suspend fun getDailyMixes(context: Context): List<DailyMix> = withContext(Dispatchers.IO) {
+        generationMutex.withLock {
+        val generation = cacheGeneration.get()
         val today = LocalDate.now().toEpochDay()
-        cachedMixes?.takeIf { cachedEpochDay == today }?.let { return@withContext it }
+        cachedMixes?.takeIf { cachedEpochDay == today }?.let { return@withLock it }
 
         val allSongs = LocalMediaRepository.getLocalMusic(context)
-        if (allSongs.isEmpty()) return@withContext emptyList()
+        if (allSongs.isEmpty()) return@withLock emptyList()
 
         // 1. Try reading disk cache for instant (<5ms) cold-start hydration
         val file = File(context.filesDir, FILE_NAME).also { cacheFile = it }
@@ -99,9 +120,14 @@ object LocalDailyMixStore {
             }.getOrNull()
 
             if (restored != null) {
-                cachedMixes = restored
-                cachedEpochDay = today
-                return@withContext restored
+                val published = synchronized(cacheLock) {
+                    if (generation != cacheGeneration.get()) false else {
+                        cachedMixes = restored
+                        cachedEpochDay = today
+                        true
+                    }
+                }
+                if (published) return@withLock restored
             }
         }
 
@@ -133,6 +159,7 @@ object LocalDailyMixStore {
                 if (statIndex >= 0) statIndex else 1000 + (1000 - (artistSongMap[artistKey]?.size ?: 0))
             }
         )
+        val rankedArtistIndex = rankedArtists.withIndex().associate { it.value to it.index }
 
         // Precompute dominant genre & parent folder per artist for vibe clustering
         val artistGenreMap = artistSongMap.mapValues { (_, songs) ->
@@ -188,12 +215,12 @@ object LocalDailyMixStore {
                         if (anchorFolder != null && artistFolderMap[cand] == anchorFolder) affinity += 2
                         affinity
                     }.thenBy { cand ->
-                        rankedArtists.indexOf(cand)
+                        rankedArtistIndex.getValue(cand)
                     }
                 )
             for (rel in relatedCandidates) {
                 if (mixSongs.size >= 25) break
-                val remainingUnused = rankedArtists.count { it !in usedArtists }
+                val remainingUnused = rankedArtists.size - usedArtists.size
                 if (mixSongs.size >= 10 && remainingUnused <= futureReserve) break
 
                 val relSongs = artistSongMap[rel].orEmpty().shuffled(rng)
@@ -232,7 +259,8 @@ object LocalDailyMixStore {
             }
         }
 
-        // Persist to disk for instant load on subsequent launches
+        // Persist to disk for instant load on subsequent launches.
+        if (generation != cacheGeneration.get()) return@withLock mixes
         runCatching {
             val root = JSONObject()
             root.put("version", CACHE_VERSION)
@@ -250,12 +278,21 @@ object LocalDailyMixStore {
                 array.put(obj)
             }
             root.put("mixes", array)
-            file.writeText(root.toString())
-        }
+            val temporary = File(file.parentFile, "${file.name}.tmp")
+            temporary.writeText(root.toString())
+            if (!temporary.renameTo(file)) throw IOException("Could not atomically replace ${file.name}")
+        }.onFailure { DebugLog.w("BitChord", "Could not write daily mix cache: ${it.message}") }
 
-        cachedMixes = mixes
-        cachedEpochDay = today
+        val published = synchronized(cacheLock) {
+            if (generation != cacheGeneration.get()) false else {
+                cachedMixes = mixes
+                cachedEpochDay = today
+                true
+            }
+        }
+        if (!published) file.delete()
         mixes
+        }
     }
 
     suspend fun getDailyMix(context: Context, id: Int): DailyMix? {

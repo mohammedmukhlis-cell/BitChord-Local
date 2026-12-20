@@ -13,6 +13,8 @@
     <exclude domain="sharedpref" path="bitchord_auth_plain.xml" />
     <exclude domain="sharedpref" path="bitchord_sources.xml" />
     <exclude domain="sharedpref" path="bitchord_sources_plain.xml" />
+    <exclude domain="sharedpref" path="bitchord_connect.xml" />
+    <exclude domain="sharedpref" path="bitchord_connect_secure.xml" />
     <!-- Addon token and tester code: credentials for this phone's owner
          (see AddonAuth). The *_secure files are the encrypted stores; the
          unsuffixed names are the legacy plain files they migrate from and the

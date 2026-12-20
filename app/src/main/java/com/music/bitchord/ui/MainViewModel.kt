@@ -1750,7 +1750,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     init {
-        LocalFavoritesStore.init(app)
         startSearchPipeline()
         startSuggestPipeline()
         startTypeaheadMediaPipeline()
@@ -1792,6 +1791,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             // drop(1): the current value is just the count so far, not a play.
             PlaybackTracker.registeredPlays.drop(1).collect { homeStale = true }
+        }
+        viewModelScope.launch {
+            ListeningStats.changes.drop(1).collect { homeStale = true }
         }
         viewModelScope.launch {
             BoundedContextRequests.snapshot.collect { snapshot ->
@@ -1938,7 +1940,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun refresh(feed: Feed) {
         if (feed in _refreshing.value) return
-        if ((feed == Feed.LIBRARY || feed == Feed.MIXES) && !_signedIn.value) return
+        if ((feed == Feed.LIBRARY || feed == Feed.MIXES) && !_signedIn.value &&
+            !(feed == Feed.MIXES && AppSettings.localModeEnabled.value)
+        ) return
         val identity = listenerKey()
         _refreshing.value = _refreshing.value + feed
         viewModelScope.launch {
@@ -2721,11 +2725,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         searchSubmitted = true
         _suggestions.value = emptyList()
         _typeaheadResults.value = emptyList()
-        // Signed in, like any search the user commits to: an anonymous search
-        // ranks by what is popular, not by what this account listens to. A
-        // term picked here is a whole query, the same one YouTube Music's own
-        // app files in history when its suggestion is tapped.
-        runSearch()
+        when (_searchSource.value) {
+            SearchSource.LIBRARY -> loadLibrarySongs()
+            SearchSource.ADDONS -> runAddonSearch(term.trim())
+            SearchSource.YOUTUBE -> runSearch()
+        }
     }
 
     fun removeSearch(id: String) = SearchHistory.remove(id)
@@ -3649,8 +3653,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (page.suggestedSongs.isNotEmpty()) return
         val songs = (page.songs as? UiState.Success)?.data ?: return
         viewModelScope.launch {
-            val picks = com.music.bitchord.data.PlaylistSuggestions.pick(songs) { videoId ->
-                YtMusicRepository.radio(videoId).getOrNull()
+            val isLocalPlaylist = AppSettings.localModeEnabled.value ||
+                OfflinePlaylists.isOfflinePlaylist(browseId) ||
+                com.music.bitchord.data.spotify.LocalPlaylistStore.getPlaylist(browseId) != null
+            val picks = if (isLocalPlaylist) {
+                songs.firstOrNull()?.let { seed ->
+                    com.music.bitchord.data.LocalSmartEngine.buildLocalAutoplayQueue(
+                        context = getApplication<Application>(),
+                        existing = songs,
+                        seedSong = seed,
+                        limit = 20,
+                    )
+                }.orEmpty()
+            } else {
+                com.music.bitchord.data.PlaylistSuggestions.pick(songs) { videoId ->
+                    YtMusicRepository.radio(videoId).getOrNull()
+                }
             }
             if (picks.isEmpty()) return@launch
             _detailStack.value = _detailStack.value.map {
@@ -3811,6 +3829,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
         return when {
+            browseId.startsWith("local:mood:") ||
+                browseId.startsWith("local:genre:") ||
+                browseId == "local:explore:hires" -> {
+                val feed = localHomeRepo.buildLocalExploreShelves(browseId)
+                val songs = feed.shelfSongs.values.flatten().distinctBy { it.videoId }
+                nonEmpty(songs) { text(R.string.no_local_audio_found) }
+            }
             Downloads.recordIdOf(browseId) != null ->
                 nonEmpty(downloadedPlaylist(browseId)) { text(R.string.downloaded_playlist_empty) }
             browseId == "local:downloads" ->

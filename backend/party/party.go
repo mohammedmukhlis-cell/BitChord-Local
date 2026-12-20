@@ -908,23 +908,31 @@ func (s *PartyStore) All() []*Party {
 }
 
 func (s *PartyStore) Sweep(now int64) []*Party {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	parties := make(map[string]*Party, len(s.parties))
+	for code, p := range s.parties {
+		parties[code] = p
+	}
+	s.mu.RUnlock()
 
 	var changed []*Party
-	for code, party := range s.parties {
+	for code, party := range parties {
 		party.Lock()
 		gone := party.ExpiredMembers(now)
 		for _, m := range gone {
 			party.Remove(m.MemberId)
 		}
 		expired := party.IsExpired(now)
-		party.Unlock()
-
 		if expired {
-			delete(s.parties, code)
+			s.mu.Lock()
+			if s.parties[code] == party {
+				delete(s.parties, code)
+			}
+			s.mu.Unlock()
+			party.Unlock()
 			continue
 		}
+		party.Unlock()
 		if len(gone) > 0 {
 			changed = append(changed, party)
 		}

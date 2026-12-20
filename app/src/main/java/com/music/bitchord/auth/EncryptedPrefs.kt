@@ -41,8 +41,29 @@ internal object EncryptedPrefs {
      * fallback. Returns null when the Keystore/keyset cannot initialize or
      * read; callers must fail closed rather than write a plaintext copy.
      */
-    fun openSecure(context: Context, name: String): SharedPreferences? =
-        runCatching { create(context.applicationContext, name) }.getOrNull()
+    fun openSecure(context: Context, name: String): SharedPreferences? {
+        val app = context.applicationContext
+        return try {
+            create(app, name)
+        } catch (error: Throwable) {
+            val stored = app.getSharedPreferences(name, Context.MODE_PRIVATE)
+            if (!isUnverifiable(error) || !stored.contains(KEYSET_ENTRY)) {
+                Log.w(TAG, "Secure preferences unavailable for $name: ${describe(error)}")
+                return null
+            }
+            Log.w(TAG, "$name's keyset no longer matches this device's Keystore (${describe(error)}); recreating it")
+            if (!app.deleteSharedPreferences(name)) {
+                Log.w(TAG, "Stale secure preferences $name could not be removed")
+                return null
+            }
+            try {
+                create(app, name)
+            } catch (retry: Throwable) {
+                Log.w(TAG, "Secure preferences $name could not be recreated: ${describe(retry)}")
+                null
+            }
+        }
+    }
 
     private fun resolve(context: Context, name: String, plainName: String): SharedPreferences {
         val encrypted = try {

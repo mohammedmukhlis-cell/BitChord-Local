@@ -322,8 +322,19 @@ class AnalysisStore(
         }
     }
 
-    private companion object {
-        const val DIRECTORY = "smart_analysis"
+    companion object {
+        private val sharedStores = ConcurrentHashMap<String, AnalysisStore>()
+
+        /**
+         * Returns the process-wide store for [directory], so negative-cache
+         * entries invalidated by a save are visible to every consumer.
+         */
+        fun shared(directory: File): AnalysisStore {
+            val normalizedDirectory = directory.absoluteFile.toPath().normalize().toString()
+            return sharedStores.computeIfAbsent(normalizedDirectory) { AnalysisStore { directory } }
+        }
+
+        private const val DIRECTORY = "smart_analysis"
 
         /**
          * Bump whenever a stored number starts being computed differently.
@@ -331,13 +342,13 @@ class AnalysisStore(
          * re-analysis costs seconds, and a beat grid interpreted under the wrong
          * assumptions is silently wrong for the life of the file.
          */
-        const val SCHEMA_VERSION = 3
+        private const val SCHEMA_VERSION = 3
 
         /** A few thousand tracks' worth, at tens of kilobytes each. */
-        const val MAX_ENTRIES = 2_000
+        private const val MAX_ENTRIES = 2_000
 
         /** Milliseconds is finer than anything downstream distinguishes. */
-        fun round(value: Double): Double =
+        private fun round(value: Double): Double =
             if (value.isFinite()) Math.round(value * 1000.0) / 1000.0 else 0.0
     }
 }

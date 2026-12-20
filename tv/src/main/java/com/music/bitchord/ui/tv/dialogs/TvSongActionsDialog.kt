@@ -1,5 +1,6 @@
 package com.music.bitchord.ui.tv.dialogs
 
+import android.content.Context
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -42,6 +43,7 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.platform.LocalContext
 import androidx.media3.session.MediaController
 import com.music.bitchord.data.LikeState
 import com.music.bitchord.data.YtMusicRepository
@@ -53,6 +55,7 @@ import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.playback.SleepTimer
 import com.music.bitchord.playback.beginRadioQueue
 import com.music.bitchord.playback.commitRadioQueue
+import com.music.bitchord.playback.loadAutoplayTracks
 import com.music.bitchord.playback.playSongs
 import com.music.bitchord.playback.toMediaItem
 import com.music.bitchord.ui.MainViewModel
@@ -115,6 +118,7 @@ fun TvSongActionMenuDialog(
     onDismiss: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     var sheet by remember { mutableStateOf(SongSheet.Actions) }
     val sleepDeadline by SleepTimer.deadline.collectAsState()
     val sleepAfterTrack by SleepTimer.afterTrack.collectAsState()
@@ -178,7 +182,7 @@ fun TvSongActionMenuDialog(
                     trailingIcon = Icons.Rounded.Radio,
                     onClick = {
                         val controller = mediaController
-                        if (controller != null) scope.launch { controller.startStation(song) }
+                        if (controller != null) scope.launch { controller.startStation(song, context) }
                         onDismiss()
                     },
                 )
@@ -258,10 +262,13 @@ private enum class SongSheet { Actions, Playlist, Sleep, Equalizer }
  * it, with the song itself first. If it's already the one playing, it keeps
  * playing and only the rest of the queue is replaced.
  */
-private suspend fun MediaController.startStation(song: Song) {
-    val related = YtMusicRepository.radio(song.videoId).getOrNull()
-        ?.filterNot { it.videoId == song.videoId }
-        ?: return
+private suspend fun MediaController.startStation(song: Song, context: Context) {
+    val related = loadAutoplayTracks(
+        existing = listOf(song),
+        seedSong = song,
+        limit = 30,
+        context = context,
+    ).getOrNull()?.takeIf { it.isNotEmpty() } ?: return
     beginRadioQueue()
     val index = currentMediaItemIndex
     if (index >= 0 && currentMediaItem?.mediaId == song.videoId) {

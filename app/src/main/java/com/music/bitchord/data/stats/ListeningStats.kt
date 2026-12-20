@@ -1,6 +1,7 @@
 package com.music.bitchord.data.stats
 
 import android.content.Context
+import android.system.Os
 import android.util.Log
 import com.music.bitchord.data.model.Song
 import kotlinx.coroutines.CoroutineScope
@@ -90,6 +91,8 @@ object ListeningStats {
      */
     private val writer = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val writeLock = Mutex()
+    @Volatile
+    private var writeEpoch = 0L
 
     /**
      * Bumped by every completed write and every import, so [summary] can tell
@@ -100,11 +103,14 @@ object ListeningStats {
 
     @Volatile
     private var statsVersion = 0L
+    private val _changes = MutableStateFlow(0L)
+    val changes = _changes.asStateFlow()
 
     @Volatile
     private var allTracksSnapshotCache: Pair<Long, Map<String, TrackEntry>>? = null
 
     /** The last summary handed out, and what it was computed from. */
+    @Volatile
     private var cached: Cached? = null
 
     private class Cached(
@@ -250,6 +256,7 @@ object ListeningStats {
             bucket.days[day] = (bucket.days[day] ?: 0L) + playedMs
             dirty = true
             statsVersion++
+            _changes.value += 1
         }
     }
 
@@ -261,12 +268,18 @@ object ListeningStats {
      * than re-serialising a month every time a track ticks over.
      */
     fun flush() {
-        pending()?.let { (key, snapshot) -> writer.launch { write(key, snapshot) } }
+        pending()?.let { (key, snapshot) ->
+            val epoch = writeEpoch
+            writer.launch { write(key, snapshot, epoch) }
+        }
     }
 
     /** As [flush], for a caller that is about to read back what it wrote. */
     private suspend fun flushAndAwait() {
-        pending()?.let { (key, snapshot) -> writer.launch { write(key, snapshot) }.join() }
+        pending()?.let { (key, snapshot) ->
+            val epoch = writeEpoch
+            writer.launch { write(key, snapshot, epoch) }.join()
+        }
     }
 
     /** The open month as bytes-to-be, or null when nothing has changed. */
@@ -292,7 +305,8 @@ object ListeningStats {
      * Written aside and renamed, so a kill mid-write leaves the previous
      * month rather than a truncated one.
      */
-    private suspend fun write(key: String, snapshot: StoredBucket) = writeLock.withLock {
+    private suspend fun write(key: String, snapshot: StoredBucket, epoch: Long) = writeLock.withLock {
+        if (epoch != writeEpoch) return@withLock
         runCatching {
             directory.mkdirs()
             val file = File(directory, "$key.json")
@@ -315,7 +329,8 @@ object ListeningStats {
         // has to reach disk before it is dropped on the floor.
         open?.let { previous ->
             val stale = previous.snapshot()
-            writer.launch { write(previous.key, stale) }
+            val epoch = writeEpoch
+            writer.launch { write(previous.key, stale, epoch) }
         }
         val loaded = read(key) ?: StoredBucket(month = key)
         return OpenBucket.of(key, loaded).also {
@@ -553,24 +568,30 @@ object ListeningStats {
      * onto a new device, and two copies of the same month added together would
      * silently double every number on the page with no way to tell afterwards.
      */
-    fun importAll(buckets: List<StoredBucket>) {
-        if (!ready) return
-        synchronized(lock) {
-            open = null
-            dirty = false
-            statsVersion++
-            allTracksSnapshotCache = null
-            directory.listFiles()?.forEach { it.delete() }
-            directory.mkdirs()
-            version++
-            cached = null
-            buckets.forEach { bucket ->
-                val key = runCatching { YearMonth.parse(bucket.month).toString() }.getOrNull()
-                    ?: return@forEach
-                runCatching {
-                    File(directory, "$key.json")
-                        .writeText(json.encodeToString(StoredBucket.serializer(), bucket))
-                }.onFailure { Log.w(TAG, "Could not import bucket $key", it) }
+    suspend fun importAll(buckets: List<StoredBucket>) = withContext(Dispatchers.IO) {
+        if (!ready) return@withContext
+        writeLock.withLock {
+            synchronized(lock) {
+                writeEpoch++
+                open = null
+                dirty = false
+                statsVersion++
+                _changes.value += 1
+                allTracksSnapshotCache = null
+                directory.listFiles()?.forEach { it.delete() }
+                directory.mkdirs()
+                version++
+                cached = null
+                buckets.forEach { bucket ->
+                    val key = runCatching { YearMonth.parse(bucket.month).toString() }.getOrNull()
+                        ?: return@forEach
+                    runCatching {
+                        val file = File(directory, "$key.json")
+                        val temporary = File(directory, "$key.json.tmp")
+                        temporary.writeText(json.encodeToString(StoredBucket.serializer(), bucket))
+                        Os.rename(temporary.absolutePath, file.absolutePath)
+                    }.onFailure { Log.w(TAG, "Could not import bucket $key", it) }
+                }
             }
         }
     }
@@ -599,14 +620,14 @@ object ListeningStats {
     ) {
         fun snapshot() = StoredBucket(
             month = key,
-            tracks = tracks.values.toList(),
-            artists = artists.map { (key, entry) -> entry.copy(key = key) },
-            albums = albums.map { (key, entry) -> entry.copy(key = key) },
+            tracks = tracks.values.map(TrackEntry::deepCopy),
+            artists = artists.map { (key, entry) -> entry.deepCopy(key) },
+            albums = albums.map { (key, entry) -> entry.deepCopy(key) },
             hours = hours.toList(),
             days = days.toMap(),
-            trackDays = trackDays.mapValues { it.value },
-            artistDays = artistDays.mapValues { it.value },
-            albumDays = albumDays.mapValues { it.value },
+            trackDays = trackDays.mapValues { it.value.copy() },
+            artistDays = artistDays.mapValues { it.value.copy() },
+            albumDays = albumDays.mapValues { it.value.copy() },
         )
 
         companion object {
@@ -988,16 +1009,18 @@ object ListeningStats {
             Triple(
                 statsVersion,
                 open?.key,
-                open?.tracks?.values?.map { it.copy() }.orEmpty(),
+                open?.tracks?.values?.map { it.deepCopy() }.orEmpty(),
             )
         }
-        allTracksSnapshotCache?.takeIf { it.first == ver }?.second?.let { return@withContext it }
+        allTracksSnapshotCache?.takeIf { it.first == ver }?.second?.let { cached ->
+            return@withContext cached.mapValues { it.value.deepCopy() }
+        }
 
         val allTracks = HashMap<String, TrackEntry>()
         for (m in months()) {
             if (m.toString() == openMonth) continue
             read(m.toString())?.tracks?.forEach { t ->
-                allTracks.merge(t.id, t.copy()) { a, b -> a.also { it.absorb(b) } }
+                allTracks.merge(t.id, t.deepCopy()) { a, b -> a.also { it.absorb(b) } }
             }
         }
         openTracks.forEach { track ->
@@ -1005,7 +1028,7 @@ object ListeningStats {
         }
         val finalVer = synchronized(lock) { statsVersion }
         if (finalVer == ver) {
-            allTracksSnapshotCache = finalVer to allTracks
+            allTracksSnapshotCache = finalVer to allTracks.mapValues { it.value.deepCopy() }
         }
         allTracks
     }
@@ -1033,17 +1056,17 @@ object ListeningStats {
     }
 
     suspend fun getDailyListeningTracks(limit: Int = 20): List<TrackEntry> = withContext(Dispatchers.IO) {
-        val oneDayAgo = System.currentTimeMillis() - 24 * 3600 * 1000L
+        val today = LocalDate.now()
         allTrackEntriesSnapshot().values
-            .filter { it.last >= oneDayAgo }
-            .sortedWith(compareByDescending<TrackEntry> { it.plays }.thenByDescending { it.last })
+            .mapNotNull { it.forDays(today, today) }
+            .sortedWith(compareByDescending<TrackEntry> { it.plays }.thenByDescending { it.ms })
             .take(limit)
     }
 
     suspend fun getWeeklyListeningTracks(limit: Int = 20): List<TrackEntry> = withContext(Dispatchers.IO) {
-        val sevenDaysAgo = System.currentTimeMillis() - 7 * 24 * 3600 * 1000L
+        val today = LocalDate.now()
         allTrackEntriesSnapshot().values
-            .filter { it.last >= sevenDaysAgo }
+            .mapNotNull { it.forDays(today.minusDays(6), today) }
             .sortedWith(compareByDescending<TrackEntry> { it.plays }.thenByDescending { it.ms })
             .take(limit)
     }
@@ -1065,6 +1088,31 @@ public data class DayStats(
     var ms: Long = 0L,
     var plays: Int = 0,
 )
+
+private fun TrackEntry.deepCopy(): TrackEntry =
+    copy(days = days.mapValuesTo(LinkedHashMap()) { it.value.copy() })
+
+private fun NameEntry.deepCopy(mapKey: String): NameEntry =
+    copy(key = mapKey, days = days.mapValuesTo(LinkedHashMap()) { it.value.copy() })
+
+internal fun TrackEntry.forDays(from: LocalDate, through: LocalDate): TrackEntry? {
+    if (days.isEmpty()) return null
+    var windowMs = 0L
+    var windowPlays = 0
+    days.forEach { (dateKey, stats) ->
+        val date = runCatching { LocalDate.parse(dateKey) }.getOrNull() ?: return@forEach
+        if (date in from..through) {
+            windowMs += stats.ms
+            windowPlays += stats.plays
+        }
+    }
+    if (windowMs == 0L && windowPlays == 0) return null
+    return copy(
+        ms = windowMs,
+        plays = windowPlays,
+        days = days.mapValuesTo(LinkedHashMap()) { it.value.copy() },
+    )
+}
 
 /** One track's totals inside a bucket. */
 @Serializable

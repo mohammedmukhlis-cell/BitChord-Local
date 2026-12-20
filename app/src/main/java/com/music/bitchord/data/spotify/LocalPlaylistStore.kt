@@ -21,13 +21,16 @@ object LocalPlaylistStore {
     private const val KEY_PLAYLISTS = "playlists_json"
 
     private lateinit var prefs: SharedPreferences
+    private val lock = Any()
 
     private val _playlists = MutableStateFlow<List<LocalPlaylist>>(emptyList())
     val playlists = _playlists.asStateFlow()
 
     fun init(context: Context) {
-        prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-        load()
+        synchronized(lock) {
+            prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            load()
+        }
     }
 
     private fun load() {
@@ -48,12 +51,17 @@ object LocalPlaylistStore {
                         videoId = sObj.optString("videoId", ""),
                         title = sObj.optString("title", ""),
                         artist = sObj.optString("artist", ""),
-                        thumbnailUrl = sObj.optString("thumbnailUrl", null).takeIf { !it.isNullOrBlank() && it != "null" },
-                        durationText = sObj.optString("durationText", null).takeIf { !it.isNullOrBlank() && it != "null" },
-                        artistId = sObj.optString("artistId", null).takeIf { !it.isNullOrBlank() && it != "null" },
-                        albumId = sObj.optString("albumId", null).takeIf { !it.isNullOrBlank() && it != "null" },
-                        albumName = sObj.optString("albumName", null).takeIf { !it.isNullOrBlank() && it != "null" },
+                        thumbnailUrl = sObj.stringOrNull("thumbnailUrl"),
+                        durationText = sObj.stringOrNull("durationText"),
+                        artistId = sObj.stringOrNull("artistId"),
+                        albumId = sObj.stringOrNull("albumId"),
+                        albumName = sObj.stringOrNull("albumName"),
                         isVideo = sObj.optBoolean("isVideo", false),
+                        localUri = sObj.stringOrNull("localUri"),
+                        localPath = sObj.stringOrNull("localPath"),
+                        localDateAddedSeconds = sObj.longOrNull("localDateAddedSeconds"),
+                        localDateModifiedSeconds = sObj.longOrNull("localDateModifiedSeconds"),
+                        trackNumber = sObj.intOrNull("trackNumber"),
                     )
                     songs.add(song)
                 }
@@ -64,29 +72,35 @@ object LocalPlaylistStore {
     }
 
     fun savePlaylist(title: String, songs: List<Song>): LocalPlaylist {
-        val id = "sp_local_" + System.currentTimeMillis()
-        val playlist = LocalPlaylist(id = id, title = title, songs = songs)
-        val updated = listOf(playlist) + _playlists.value.filterNot { it.id == id }
-        _playlists.value = updated
-        persist(updated)
-        return playlist
+        synchronized(lock) {
+            val id = "sp_local_" + System.currentTimeMillis()
+            val playlist = LocalPlaylist(id = id, title = title, songs = songs)
+            val updated = listOf(playlist) + _playlists.value.filterNot { it.id == id }
+            _playlists.value = updated
+            persist(updated)
+            return playlist
+        }
     }
 
     fun deletePlaylist(id: String) {
-        val updated = _playlists.value.filterNot { it.id == id || it.browseId == id || it.id == id.removePrefix("local:playlist:") }
-        _playlists.value = updated
-        persist(updated)
+        synchronized(lock) {
+            val updated = _playlists.value.filterNot { it.id == id || it.browseId == id || it.id == id.removePrefix("local:playlist:") }
+            _playlists.value = updated
+            persist(updated)
+        }
     }
 
     fun renamePlaylist(id: String, newTitle: String) {
-        val cleanId = id.removePrefix("local:playlist:").removePrefix("VL")
-        val updated = _playlists.value.map {
-            if (it.id == cleanId || it.id == id || it.browseId == id) {
-                it.copy(title = newTitle)
-            } else it
+        synchronized(lock) {
+            val cleanId = id.removePrefix("local:playlist:").removePrefix("VL")
+            val updated = _playlists.value.map {
+                if (it.id == cleanId || it.id == id || it.browseId == id) {
+                    it.copy(title = newTitle)
+                } else it
+            }
+            _playlists.value = updated
+            persist(updated)
         }
-        _playlists.value = updated
-        persist(updated)
     }
 
     /**
@@ -95,27 +109,31 @@ object LocalPlaylistStore {
      * to say which copy was picked, and they play the same either way.
      */
     fun removeSong(browseId: String, song: Song) {
-        val updated = _playlists.value.map { playlist ->
-            if (playlist.browseId != browseId) return@map playlist
-            val index = playlist.songs.indexOfFirst { it.videoId == song.videoId }
-            if (index < 0) playlist else playlist.copy(songs = playlist.songs.filterIndexed { i, _ -> i != index })
+        synchronized(lock) {
+            val updated = _playlists.value.map { playlist ->
+                if (playlist.browseId != browseId) return@map playlist
+                val index = playlist.songs.indexOfFirst { it.videoId == song.videoId }
+                if (index < 0) playlist else playlist.copy(songs = playlist.songs.filterIndexed { i, _ -> i != index })
+            }
+            _playlists.value = updated
+            persist(updated)
         }
-        _playlists.value = updated
-        persist(updated)
     }
 
     /** Puts [song] at the end of the playlist at [browseId], unless it is there already. */
     fun addSong(browseId: String, song: Song) {
-        val target = getPlaylist(browseId)?.id ?: return
-        val updated = _playlists.value.map { playlist ->
-            if (playlist.id != target || playlist.songs.any { it.videoId == song.videoId }) {
-                playlist
-            } else {
-                playlist.copy(songs = playlist.songs + song)
+        synchronized(lock) {
+            val target = getPlaylist(browseId)?.id ?: return
+            val updated = _playlists.value.map { playlist ->
+                if (playlist.id != target || playlist.songs.any { it.videoId == song.videoId }) {
+                    playlist
+                } else {
+                    playlist.copy(songs = playlist.songs + song)
+                }
             }
+            _playlists.value = updated
+            persist(updated)
         }
-        _playlists.value = updated
-        persist(updated)
     }
 
     fun getPlaylist(id: String): LocalPlaylist? {
@@ -143,6 +161,11 @@ object LocalPlaylistStore {
                     sObj.put("albumId", song.albumId)
                     sObj.put("albumName", song.albumName)
                     sObj.put("isVideo", song.isVideo)
+                    sObj.put("localUri", song.localUri)
+                    sObj.put("localPath", song.localPath)
+                    sObj.put("localDateAddedSeconds", song.localDateAddedSeconds)
+                    sObj.put("localDateModifiedSeconds", song.localDateModifiedSeconds)
+                    sObj.put("trackNumber", song.trackNumber)
                     songsArray.put(sObj)
                 }
                 pObj.put("songs", songsArray)
@@ -151,4 +174,13 @@ object LocalPlaylistStore {
             prefs.edit().putString(KEY_PLAYLISTS, jsonArray.toString()).apply()
         }
     }
+
+    private fun JSONObject.stringOrNull(key: String): String? =
+        if (!has(key) || isNull(key)) null else optString(key).takeIf { it.isNotBlank() && it != "null" }
+
+    private fun JSONObject.longOrNull(key: String): Long? =
+        if (!has(key) || isNull(key)) null else optLong(key)
+
+    private fun JSONObject.intOrNull(key: String): Int? =
+        if (!has(key) || isNull(key)) null else optInt(key)
 }

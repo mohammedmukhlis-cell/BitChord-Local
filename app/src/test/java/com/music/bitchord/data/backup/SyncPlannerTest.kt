@@ -4,6 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlinx.serialization.json.Json
 
 /** What a sync uploads, downloads and drops — and that doing it twice does nothing. */
 class SyncPlannerTest {
@@ -67,5 +68,23 @@ class SyncPlannerTest {
         assertTrue(SyncPlanner.supersededBy(me, manifest("other"), "t2"))
         // A device this install created: any other owner means a restore elsewhere.
         assertTrue(SyncPlanner.supersededBy(me.copy(adoptedManifestAt = null), manifest("other"), "t2"))
+    }
+
+    @Test
+    fun manifest_roundTripsLocalDataAndReadsOlderSchema() {
+        val manifest = DeviceManifest(
+            deviceId = "dev",
+            localFavorites = mapOf("song:one" to 123L),
+            offlinePlaylistsJson = """[{"id":"local:mix","name":"Mix"}]""",
+        )
+        val encoded = Json.encodeToString(DeviceManifest.serializer(), manifest)
+        assertEquals(manifest, Json.decodeFromString(DeviceManifest.serializer(), encoded))
+
+        val older = Json { ignoreUnknownKeys = true }.decodeFromString(
+            DeviceManifest.serializer(),
+            """{"deviceId":"old-device","name":"Older backup"}""",
+        )
+        assertTrue(older.localFavorites.isEmpty())
+        assertEquals(null, older.offlinePlaylistsJson)
     }
 }

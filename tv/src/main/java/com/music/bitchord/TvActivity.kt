@@ -28,6 +28,7 @@ class TvActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        consumeLinks(intent)
 
         // Attach TV Refresh Rate and Display Controller
         TvRefreshRateController.attach(this)

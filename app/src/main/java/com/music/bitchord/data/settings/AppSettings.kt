@@ -13,6 +13,7 @@ import androidx.media3.common.Player
 import com.music.bitchord.BuildConfig
 import com.music.bitchord.auth.AuthStore
 import com.music.bitchord.data.Http
+import com.music.bitchord.data.LocalMediaRepository
 import com.music.bitchord.data.scrobbling.ScrobbleRetry
 import com.music.bitchord.data.canvas.SpotifyToken
 import com.music.bitchord.data.innertube.StreamResolver
@@ -27,6 +28,8 @@ import com.music.bitchord.playback.EqualizerPreset
 import com.music.bitchord.ui.player.AutoMixArtworkPreferences
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
 
@@ -190,6 +193,36 @@ enum class SongSort {
     TITLE_DESC,
     DATE_ADDED_ASC,
     DATE_ADDED_DESC,
+}
+
+internal fun encodeDetailSongSorts(values: Map<String, SongSort>): String =
+    Json.encodeToString<Map<String, String>>(values.mapValues { it.value.name })
+
+internal fun decodeDetailSongSorts(stored: String?): Map<String, SongSort> {
+    if (stored.isNullOrBlank()) return emptyMap()
+    val jsonValues = runCatching { Json.decodeFromString<Map<String, String>>(stored) }.getOrNull()
+    if (jsonValues != null) {
+        return jsonValues.mapNotNull { (id, name) ->
+            SongSort.entries.firstOrNull { it.name == name }?.let { id to it }
+        }.toMap()
+    }
+    return stored.split(",")
+        .mapNotNull { entry ->
+            val id = entry.substringBefore('=', "")
+            val sort = SongSort.entries.firstOrNull { it.name == entry.substringAfter('=', "") }
+            if (id.isBlank() || sort == null) null else id to sort
+        }
+        .toMap()
+}
+
+internal fun encodePinnedPlaylists(values: List<String>): String =
+    Json.encodeToString<List<String>>(values)
+
+internal fun decodePinnedPlaylists(stored: String?): List<String> {
+    if (stored.isNullOrBlank()) return emptyList()
+    return runCatching { Json.decodeFromString<List<String>>(stored) }.getOrElse {
+        stored.split(",").filter(String::isNotBlank)
+    }
 }
 
 /**
@@ -1113,6 +1146,7 @@ object AppSettings {
         this.authStore = authStore
         moveSecretsOutOfSettings()
         com.music.bitchord.data.spotify.LocalPlaylistStore.init(context)
+        com.music.bitchord.data.LocalFavoritesStore.init(context)
         com.music.bitchord.data.OfflinePlaylists.init(
             context,
             likedTitle = context.getString(com.music.bitchord.R.string.auto_liked),
@@ -1134,7 +1168,12 @@ object AppSettings {
      */
     fun reload() {
         if (!this::prefs.isInitialized) return
+        val oldFilter = filterNonMusicAudio.value
+        val oldFolder = localMusicFolderUri.value
         readAll()
+        if (oldFilter != filterNonMusicAudio.value || oldFolder != localMusicFolderUri.value) {
+            LocalMediaRepository.invalidateCache()
+        }
     }
 
     /**
@@ -2421,8 +2460,10 @@ object AppSettings {
     }
 
     fun setFilterNonMusicAudio(value: Boolean) {
+        val changed = filterNonMusicAudio.value != value
         filterNonMusicAudio.value = value
         prefs.edit().putBoolean(KEY_FILTER_NON_MUSIC_AUDIO, value).apply()
+        if (changed) LocalMediaRepository.invalidateCache()
     }
 
     /** Toggle Local Mode on or off. Changes take effect immediately. */
@@ -2450,7 +2491,7 @@ object AppSettings {
         detailSongSorts.value = detailSongSorts.value + (browseId to value)
         prefs.edit().putString(
             KEY_DETAIL_SONG_SORTS,
-            detailSongSorts.value.entries.joinToString(",") { (id, sort) -> "$id=${sort.name}" },
+            encodeDetailSongSorts(detailSongSorts.value),
         ).apply()
     }
 
@@ -2465,8 +2506,10 @@ object AppSettings {
     }
 
     fun setLocalMusicFolderUri(value: String) {
+        val changed = localMusicFolderUri.value != value
         localMusicFolderUri.value = value
         prefs.edit().putString(KEY_LOCAL_MUSIC_FOLDER_URI, value).apply()
+        if (changed) LocalMediaRepository.invalidateCache()
     }
 
     fun setWebDavUrl(value: String) {
@@ -2585,25 +2628,15 @@ object AppSettings {
             else -> current + browseId
         }
         pinnedPlaylists.value = updated
-        prefs.edit().putString(KEY_PINNED_PLAYLISTS, updated.joinToString(",")).apply()
+        prefs.edit().putString(KEY_PINNED_PLAYLISTS, encodePinnedPlaylists(updated)).apply()
         return browseId in updated
     }
 
     private fun readDetailSongSorts(): Map<String, SongSort> =
-        prefs.getString(KEY_DETAIL_SONG_SORTS, null)
-            ?.split(",")
-            ?.mapNotNull { entry ->
-                val id = entry.substringBefore('=', "")
-                val sort = SongSort.entries.firstOrNull { it.name == entry.substringAfter('=', "") }
-                if (id.isBlank() || sort == null) null else id to sort
-            }
-            ?.toMap()
-            ?: emptyMap()
+        decodeDetailSongSorts(prefs.getString(KEY_DETAIL_SONG_SORTS, null))
 
-    private fun readPinnedPlaylists(): List<String> {
-        val stored = prefs.getString(KEY_PINNED_PLAYLISTS, null) ?: return emptyList()
-        return stored.split(",").filter { it.isNotBlank() }
-    }
+    private fun readPinnedPlaylists(): List<String> =
+        decodePinnedPlaylists(prefs.getString(KEY_PINNED_PLAYLISTS, null))
 
     /** Forgets the account: token and cached profile. */
     fun clearDiscordAccount() {

@@ -109,6 +109,11 @@ import com.music.bitchord.data.listentogether.partyUpcomingAfter
 import com.music.bitchord.R
 import com.music.bitchord.data.LocalMediaRepository
 import com.music.bitchord.data.OfflinePlaylists
+import com.music.bitchord.data.LocalFavoritesStore
+import com.music.bitchord.data.LocalMusicHomeRepository
+import com.music.bitchord.data.NormalizedTrackLookup
+import com.music.bitchord.data.spotify.LocalPlaylistStore
+import com.music.bitchord.data.stats.ListeningStats
 import com.music.bitchord.data.canvas.CanvasRepository
 import com.music.bitchord.data.innertube.InnertubeParser
 import com.music.bitchord.data.YtMusicRepository
@@ -333,9 +338,7 @@ private const val ALIGNMENT_HEAD_TIMEOUT_MS = 20_000L
 private const val ALIGNMENT_MEASURE_TIMEOUT_MS = 30_000L
 
 private fun Song.canStartStation(): Boolean =
-    videoId.isNotBlank() &&
-        !videoId.startsWith("content://") &&
-        !videoId.startsWith("file://")
+    videoId.isNotBlank()
 
 /**
  * Background playback via Media3. A [MediaLibraryService] gives us the media
@@ -1812,6 +1815,15 @@ class PlaybackService : MediaLibraryService() {
                     publishWidgetState()
                 }
         }
+        scope.launch {
+            LocalFavoritesStore.likedSongIds
+                .map { liked -> player?.currentMediaItem?.mediaId?.let { it in liked } }
+                .distinctUntilChanged()
+                .collectLatest {
+                    refreshCustomLayouts()
+                    publishWidgetState()
+                }
+        }
 
         bluetoothTracker.start()
         scope.launch {
@@ -2677,7 +2689,7 @@ class PlaybackService : MediaLibraryService() {
         val song = item?.toSong() ?: return false
         // Downloaded YouTube tracks retain their account identity.
         return if (song.usesDeviceLikes(SignedIn.state(this).value)) {
-            OfflinePlaylists.isLiked(song)
+            LocalFavoritesStore.isLiked(song.videoId) || OfflinePlaylists.isLiked(song)
         } else {
             LikeState.overrides.value[song.videoId] == LikeStatus.LIKE
         }
@@ -7549,7 +7561,9 @@ class PlaybackService : MediaLibraryService() {
         // started from the widget or a restart has none until something seeds
         // it. Unknown is not "not liked", so keep what was last published for
         // this same track rather than emptying a heart that was right.
-        val liked = (if (song.usesDeviceLikes(SignedIn.state(this).value)) OfflinePlaylists.isLiked(song) else null)
+        val liked = (if (song.usesDeviceLikes(SignedIn.state(this).value)) {
+            LocalFavoritesStore.isLiked(song.videoId) || OfflinePlaylists.isLiked(song)
+        } else null)
             ?: LikeState.overrides.value[song.videoId]?.let { it == LikeStatus.LIKE }
             ?: MediaWidgetSnapshot.load(this).takeIf { it.mediaId == song.videoId }?.isLiked
             ?: false
@@ -10501,7 +10515,92 @@ class PlaybackService : MediaLibraryService() {
         ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> = scope.future(Dispatchers.IO) {
             val isGridFolder = parentId == MEDIA_ROOT_ID || parentId == MEDIA_PLAYLISTS_ID || parentId == MEDIA_PARTY_ID ||
                 parseMoodMediaId(parentId) != null
-            val items: List<MediaItem> = when (parentId) {
+            val offlinePlaylist = OfflinePlaylists.get(parentId)
+            val importedPlaylist = LocalPlaylistStore.getPlaylist(parentId)
+            val localModeItems: List<MediaItem>? = if (!AppSettings.localModeEnabled.value) null else when (parentId) {
+                MEDIA_RECENTS_ID -> {
+                    val local = LocalMediaRepository.getLocalMusic(this@PlaybackService)
+                    val byId = local.associateBy { it.videoId }
+                    val lookup = NormalizedTrackLookup(local, Song::title, Song::artist)
+                    val songs = ListeningStats.getRecentlyPlayed(MAX_AUTO_PAGE_SIZE).mapNotNull { entry ->
+                        byId[entry.id] ?: lookup[entry.title, entry.artist]
+                    }.distinctBy { it.videoId }
+                    songs.forEach { songCache[it.videoId] = it }
+                    if (songs.isEmpty()) listOf(createInfoItem("msg:empty_recents", getString(R.string.auto_empty_recents_title)))
+                    else autoBrowseItems(
+                        songs,
+                        QueueSource(getString(R.string.shelf_recents), PlaybackSourceType.BROWSE, parentId),
+                        cookie = null,
+                    )
+                }
+                MEDIA_QUICK_PICKS_ID -> {
+                    val feed = LocalMusicHomeRepository(this@PlaybackService).buildLocalHomeFeed()
+                    val songs = feed.shelfSongs.entries
+                        .firstOrNull { it.key.equals("Quick picks", ignoreCase = true) }
+                        ?.value.orEmpty()
+                        .ifEmpty { LocalMediaRepository.getLocalMusic(this@PlaybackService).take(MAX_AUTO_PAGE_SIZE) }
+                    songs.forEach { songCache[it.videoId] = it }
+                    if (songs.isEmpty()) listOf(loadFailedItem(parentId))
+                    else autoBrowseItems(
+                        songs,
+                        QueueSource(getString(R.string.shelf_quick_picks), PlaybackSourceType.BROWSE, parentId),
+                        cookie = null,
+                    )
+                }
+                MEDIA_LIKED_ID -> {
+                    val songs = (LocalMediaRepository.getLocalMusic(this@PlaybackService) +
+                        Downloads.getDownloadedSongs(this@PlaybackService))
+                        .distinctBy { it.videoId }
+                    val liked = (LocalFavoritesStore.getLikedSongs(songs) +
+                        OfflinePlaylists.get(OfflinePlaylists.PREFIX + OfflinePlaylists.LIKED_ID)?.songs.orEmpty())
+                        .distinctBy { it.videoId }
+                    liked.forEach { songCache[it.videoId] = it }
+                    if (liked.isEmpty()) listOf(createInfoItem("msg:empty_liked", getString(R.string.offline_liked_empty)))
+                    else autoBrowseItems(
+                        liked,
+                        QueueSource(getString(R.string.auto_liked), PlaybackSourceType.BROWSE, parentId),
+                        cookie = null,
+                    )
+                }
+                MEDIA_PLAYLISTS_ID -> {
+                    val offline = OfflinePlaylists.playlists.value.map { playlist ->
+                        createFolderItem(
+                            playlist.browseId,
+                            playlist.title,
+                            mediaType = MediaMetadata.MEDIA_TYPE_FOLDER_PLAYLISTS,
+                            isGrid = true,
+                        )
+                    }
+                    val imported = LocalPlaylistStore.playlists.value.map { playlist ->
+                        createFolderItem(
+                            playlist.browseId,
+                            playlist.title,
+                            mediaType = MediaMetadata.MEDIA_TYPE_FOLDER_PLAYLISTS,
+                            isGrid = true,
+                        )
+                    }
+                    (offline + imported).ifEmpty {
+                        listOf(createInfoItem("msg:empty_playlists", getString(R.string.auto_empty_playlists_title)))
+                    }
+                }
+                MEDIA_EXPLORE_ID -> {
+                    val sections = LocalMusicHomeRepository(this@PlaybackService).buildLocalExploreSections()
+                    sections.flatMap { section ->
+                        section.items.map { item ->
+                            createFolderItem(
+                                item.browseId,
+                                item.title,
+                                mediaType = MediaMetadata.MEDIA_TYPE_FOLDER_PLAYLISTS,
+                                isGrid = true,
+                            ).inGroup(section.title)
+                        }
+                    }.ifEmpty {
+                        listOf(createInfoItem("msg:empty_explore", getString(R.string.nothing_to_explore)))
+                    }
+                }
+                else -> null
+            }
+            val items: List<MediaItem> = localModeItems ?: when (parentId) {
                 // Four, because Android Auto draws the root as tabs and drops
                 // every child past KEY_ROOT_CHILDREN_LIMIT (4): a fifth tab took
                 // Downloads, the one folder that plays with no signal, with it.
@@ -10716,6 +10815,38 @@ class PlaybackService : MediaLibraryService() {
                 }
                 else -> {
                     when {
+                        offlinePlaylist != null -> {
+                            val playlist = offlinePlaylist
+                            val songs = LocalMediaRepository.present(this@PlaybackService, playlist.songs)
+                            songs.forEach { songCache[it.videoId] = it }
+                            autoBrowseItems(
+                                songs,
+                                QueueSource(playlist.title, PlaybackSourceType.BROWSE, parentId),
+                                cookie = null,
+                            )
+                        }
+                        importedPlaylist != null -> {
+                            val playlist = importedPlaylist
+                            playlist.songs.forEach { songCache[it.videoId] = it }
+                            autoBrowseItems(
+                                playlist.songs,
+                                QueueSource(playlist.title, PlaybackSourceType.BROWSE, parentId),
+                                cookie = null,
+                            )
+                        }
+                        parentId.startsWith("local:mood:") ||
+                            parentId.startsWith("local:genre:") ||
+                            parentId.startsWith("local:vibe:") ||
+                            parentId.startsWith("local:explore:") -> {
+                            val feed = LocalMusicHomeRepository(this@PlaybackService).buildLocalExploreShelves(parentId)
+                            val songs = feed.shelfSongs.values.flatten().distinctBy { it.videoId }
+                            songs.forEach { songCache[it.videoId] = it }
+                            autoBrowseItems(
+                                songs,
+                                QueueSource(getString(R.string.explore), PlaybackSourceType.BROWSE, parentId),
+                                cookie = null,
+                            )
+                        }
                         // A mood or genre: its playlists as covers, one heading per YouTube shelf.
                         parseMoodMediaId(parentId) != null -> {
                             val (browseId, moodParams) = parseMoodMediaId(parentId)!!

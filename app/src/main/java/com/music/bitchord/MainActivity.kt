@@ -1774,11 +1774,15 @@ private fun BitChordApp(
                 .filterNot { it.fromAutoplay }
                 .map { it.mediaId }
             scope.launch {
+            val localSeed = song.videoId.startsWith("content://") ||
+                song.videoId.startsWith("file://") ||
+                song.videoId.startsWith("webdav:") ||
+                song.videoId.startsWith("smb:")
                 val seed = song.copy(
                     radioName = song.title,
                     playbackSource = song.title,
-                    playbackSourceType = PlaybackSourceType.SHARED_LINK,
-                    playbackSourceId = song.videoId,
+                playbackSourceType = if (localSeed) PlaybackSourceType.BROWSE else PlaybackSourceType.SHARED_LINK,
+                playbackSourceId = if (localSeed) "local:all" else song.videoId,
                 )
                 val related = loadAutoplayTracks(
                     existing = listOf(seed),
@@ -2177,13 +2181,26 @@ private fun BitChordApp(
                 viewModel.openDetail(request.browseId, title = "")
             }
             is LinkRequest.Search -> {
-                val songs = if (!request.play) null else {
+                val localSearch = request.play &&
+                    viewModel.searchSource.value == com.music.bitchord.ui.SearchSource.LIBRARY
+                val localSong = if (localSearch) {
+                    val query = request.query.trim()
+                    LocalMediaRepository.getLocalMusic(context).firstOrNull { song ->
+                        song.title.contains(query, ignoreCase = true) ||
+                            song.artist.contains(query, ignoreCase = true)
+                    }
+                } else null
+                val songs = if (!request.play || localSearch) null else {
                     YtMusicRepository.search(request.query, SearchFilter.SONGS).getOrNull()
                         ?.filterIsInstance<SearchResult.Track>()
                 }
-                val top = songs?.firstOrNull()?.song
+                val top = localSong ?: songs?.firstOrNull()?.song
                 if (top != null) {
-                    playRadio(top, QueueSource(searchLabel, PlaybackSourceType.SEARCH))
+                    playRadio(
+                        top,
+                        if (localSearch) QueueSource(context.getString(R.string.local_music), PlaybackSourceType.BROWSE, "local:all")
+                        else QueueSource(searchLabel, PlaybackSourceType.SEARCH),
+                    )
                 } else {
                     // Either the link was a search to look at, or "play X"
                     // found nothing to start — and the results are a better
@@ -2212,7 +2229,7 @@ private fun BitChordApp(
                 playFrom(
                     listOf(song),
                     0,
-                    QueueSource(openedFileLabel, PlaybackSourceType.SHARED_LINK, song.localUri),
+                    QueueSource(openedFileLabel, PlaybackSourceType.BROWSE, "local:all"),
                 )
                 showNowPlaying = true
             }
@@ -3037,13 +3054,22 @@ private fun BitChordApp(
                     }
                     PlaybackSourceType.EXPLORE -> selectedTab = TAB_EXPLORE
                     PlaybackSourceType.SHARED_LINK -> {
-                        val id = sourceId ?: return@openSource
-                        context.startActivity(
-                            Intent(
-                                Intent.ACTION_VIEW,
-                                Uri.parse("https://music.youtube.com/watch?v=$id"),
-                            ),
-                        )
+                        val id = sourceId?.takeIf {
+                            it.isNotBlank() &&
+                                !it.startsWith("content://") &&
+                                !it.startsWith("file://") &&
+                                !it.startsWith("webdav:") &&
+                                !it.startsWith("smb:") &&
+                                !it.startsWith("local:")
+                        } ?: return@openSource
+                        runCatching {
+                            context.startActivity(
+                                Intent(
+                                    Intent.ACTION_VIEW,
+                                    Uri.parse("https://music.youtube.com/watch?v=$id"),
+                                ),
+                            )
+                        }
                     }
                     // Handled inside NowPlayingScreen by opening its queue.
                     PlaybackSourceType.QUEUE -> Unit
@@ -4944,7 +4970,7 @@ private fun BitChordApp(
                 },
                 onAddToPlaylist = {
                     songActions = null
-                    if (song.localUri != null && (song.videoId.startsWith("content://") || song.videoId.startsWith("file://"))) {
+                    if (song.usesDeviceLikes(signedIn)) {
                         offlinePlaylistTarget = song
                     } else {
                         viewModel.loadPlaylists()

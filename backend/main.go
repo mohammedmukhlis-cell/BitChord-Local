@@ -398,13 +398,12 @@ func handleCreateParty(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusInternalServerError, "server_error", "Failed to create party.")
 		return
 	}
+	p.Lock()
 	// This must be present in the creation response. Waiting for the first
 	// WebSocket control can lose the setting before that socket is established.
 	if req.AutoplayEnabled != nil {
 		p.Playback.AutoplayEnabled = *req.AutoplayEnabled
 	}
-
-	p.Lock()
 	// A brand-new party has no member for this device yet, so there is nothing
 	// to authenticate against; the token is issued by this call.
 	m, err := p.Join(req.UserId, req.DeviceId, req.DisplayName, req.AvatarUrl, "")
@@ -418,8 +417,8 @@ func handleCreateParty(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusInternalServerError, "server_error", err.Error())
 		return
 	}
-	partyWire := p.ToWire()
-	youWire := m.ToWire()
+	partyWire := partyWireSnapshot(p)
+	youWire := memberWireSnapshot(m)
 	token := m.Token
 	code := p.Code
 	p.Unlock()
@@ -467,8 +466,8 @@ func handleJoinParty(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusInternalServerError, "server_error", err.Error())
 		return
 	}
-	partyWire := p.ToWire()
-	youWire := m.ToWire()
+	partyWire := partyWireSnapshot(p)
+	youWire := memberWireSnapshot(m)
 	token := m.Token
 	pCode := p.Code
 	p.Unlock()
@@ -570,7 +569,7 @@ func handleGetParty(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusUnauthorized, "unauthorized", "Bad token.")
 		return
 	}
-	partyWire := p.ToWire()
+	partyWire := partyWireSnapshot(p)
 	p.Unlock()
 
 	jsonResponse(w, http.StatusOK, partyWire)
@@ -934,8 +933,8 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	p.Lock()
 	welcome := map[string]interface{}{
 		"type":     protocol.FrameWelcome,
-		"you":      member.ToWire(),
-		"party":    p.ToWire(),
+		"you":      memberWireSnapshot(member),
+		"party":    partyWireSnapshot(p),
 		"serverMs": clock.NowMs(),
 	}
 	membersF := membersFrame(p)
@@ -946,8 +945,12 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 
 	// Read loop
 	defer func() {
-		hubInst.Detach(p.Code, member.MemberId, sc)
+		detached := hubInst.Detach(p.Code, member.MemberId, sc)
 		_ = sc.Close()
+
+		if !detached {
+			return
+		}
 
 		p.Lock()
 		p.MarkConnected(member, false)
@@ -974,35 +977,42 @@ func handleSocketFrame(p *party.Party, member *party.Member, sc *hub.SafeConn, f
 	}
 
 	p.Lock()
-	defer p.Unlock()
 	// The socket was authenticated once, at the handshake. A member who has
 	// since left or been removed no longer speaks for the party, and a removed
 	// host would otherwise keep its host powers after a new host was chosen.
 	if p.Members[member.MemberId] != member {
+		p.Unlock()
 		return
 	}
 	if !p.SpendFrameBudget(member) {
-		_ = sc.WriteJSON(map[string]interface{}{
+		response := map[string]interface{}{
 			"type": protocol.FrameError, "error": "rate_limited", "message": "Too many messages at once.",
-		})
+		}
+		p.Unlock()
+		if sc != nil {
+			_ = sc.WriteJSON(response)
+		}
 		return
 	}
 
 	member.LastSeenMs = clock.NowMs()
 
+	var response map[string]interface{}
+	var broadcasts []interface{}
+	kickMemberID := ""
 	switch kind {
 	case protocol.FramePing:
-		_ = sc.WriteJSON(map[string]interface{}{
+		response = map[string]interface{}{
 			"type":     protocol.FramePong,
 			"clientMs": frame["clientMs"],
 			"serverMs": clock.NowMs(),
-		})
+		}
 
 	case protocol.FrameSync:
-		_ = sc.WriteJSON(stateFrame(p))
+		response = stateFrame(p)
 
 	case protocol.FrameSyncQueue:
-		_ = sc.WriteJSON(queueFrame(p))
+		response = queueFrame(p)
 
 	case protocol.FrameReport:
 		// Playhead position report from client for monitoring
@@ -1015,47 +1025,64 @@ func handleSocketFrame(p *party.Party, member *party.Member, sc *hub.SafeConn, f
 
 	case protocol.FrameControl:
 		if !p.SpendControlBudget(member) {
-			_ = sc.WriteJSON(map[string]interface{}{
+			response = map[string]interface{}{
 				"type":    protocol.FrameError,
 				"error":   "rate_limited",
 				"message": "Too many controls at once.",
-			})
-			return
+			}
+			break
 		}
 
 		queueBefore := p.Playback.QueueSeq
 		action, _ := frame["action"].(string)
-		success, errCode, errMsg := applyControl(p, member, action, frame)
+		success, errCode, errMsg, kickedMemberID := applyControl(p, member, action, frame)
 		if success {
 			p.Touch()
 			// If queue changed, broadcast queue first
 			if p.Playback.QueueSeq != queueBefore {
-				hubInst.Broadcast(p.Code, queueFrame(p), "")
+				broadcasts = append(broadcasts, queueFrame(p))
 			}
-			hubInst.Broadcast(p.Code, stateFrame(p), "")
+			broadcasts = append(broadcasts, stateFrame(p))
 			if action == protocol.ActionKick ||
 				action == protocol.ActionSetMaxMembers ||
 				action == protocol.ActionSetHostOnlyControl {
-				hubInst.Broadcast(p.Code, membersFrame(p), "")
+				broadcasts = append(broadcasts, membersFrame(p))
 			}
-			hubInst.Broadcast(p.Code, activityFrame(member, action, frame), "")
+			broadcasts = append(broadcasts, activityFrame(member, action, frame))
+			kickMemberID = kickedMemberID
 		} else if errCode != "" {
-			_ = sc.WriteJSON(map[string]interface{}{
+			response = map[string]interface{}{
 				"type":    protocol.FrameError,
 				"error":   errCode,
 				"message": errMsg,
-			})
+			}
 		}
+	}
+	p.Unlock()
+
+	if response != nil && sc != nil {
+		_ = sc.WriteJSON(response)
+	}
+	if kickMemberID != "" {
+		hubInst.Send(p.Code, kickMemberID, map[string]interface{}{
+			"type":    protocol.FrameBye,
+			"reason":  "kicked",
+			"message": "The host removed you from this party.",
+		})
+		hubInst.CloseMember(p.Code, kickMemberID)
+	}
+	for _, outgoing := range broadcasts {
+		hubInst.Broadcast(p.Code, outgoing, "")
 	}
 }
 
-func applyControl(p *party.Party, member *party.Member, action string, frame map[string]interface{}) (bool, string, string) {
+func applyControl(p *party.Party, member *party.Member, action string, frame map[string]interface{}) (bool, string, string, string) {
 	// Enforced here rather than left to the clients. An app that hides its own
 	// next button is a courtesy; this is what actually stops a listener's
 	// device — a stale build, a backgrounded one still echoing an old intent,
 	// or something else entirely — from moving the music for everybody.
 	if protocol.ControlActions[action] && !p.MayControl(member) {
-		return false, "host_only", "Only the host can control the music in this party."
+		return false, "host_only", "Only the host can control the music in this party.", ""
 	}
 
 	var posPtr *int64
@@ -1067,24 +1094,24 @@ func applyControl(p *party.Party, member *party.Member, action string, frame map
 	switch action {
 	case protocol.ActionPlay:
 		p.Playback.Play(&member.MemberId, posPtr)
-		return true, "", ""
+		return true, "", "", ""
 
 	case protocol.ActionPause:
 		p.Playback.Pause(&member.MemberId, posPtr)
-		return true, "", ""
+		return true, "", "", ""
 
 	case protocol.ActionSeek:
 		if posPtr == nil {
-			return false, "missing_position", "seek requires positionMs"
+			return false, "missing_position", "seek requires positionMs", ""
 		}
 		p.Playback.Seek(&member.MemberId, *posPtr)
-		return true, "", ""
+		return true, "", "", ""
 
 	case protocol.ActionSetTrack:
 		trackMap, _ := frame["track"].(map[string]interface{})
 		t := party.TrackFromWire(trackMap)
 		if t == nil {
-			return false, "invalid_track", "Track must include videoId"
+			return false, "invalid_track", "Track must include videoId", ""
 		}
 		pos := int64(0)
 		if posPtr != nil {
@@ -1100,7 +1127,7 @@ func applyControl(p *party.Party, member *party.Member, action string, frame map
 			qIndexPtr = &qi
 		}
 		p.Playback.SetTrack(&member.MemberId, t, pos, isPlaying, qIndexPtr, &member.DisplayName)
-		return true, "", ""
+		return true, "", "", ""
 
 	case protocol.ActionSetQueue:
 		itemsRaw, _ := frame["queue"].([]interface{})
@@ -1117,7 +1144,7 @@ func applyControl(p *party.Party, member *party.Member, action string, frame map
 			qIdx = int(idxNum)
 		}
 		p.Playback.SetQueue(&member.MemberId, tracks, qIdx)
-		return true, "", ""
+		return true, "", "", ""
 
 	case protocol.ActionQueueAdd:
 		var tracksToAdd []*party.Track
@@ -1138,11 +1165,11 @@ func applyControl(p *party.Party, member *party.Member, action string, frame map
 		ok, reason := p.Playback.AddUpcoming(&member.MemberId, tracksToAdd, playNext)
 		if !ok {
 			if reason == "queue_full" {
-				return false, "queue_full", fmt.Sprintf("Queue is full (maximum %d upcoming songs).", config.MaxUpcomingQueue)
+				return false, "queue_full", fmt.Sprintf("Queue is full (maximum %d upcoming songs).", config.MaxUpcomingQueue), ""
 			}
-			return false, reason, "Could not add track to queue."
+			return false, reason, "Could not add track to queue.", ""
 		}
-		return true, "", ""
+		return true, "", "", ""
 
 	case protocol.ActionQueueRemove:
 		vid, _ := frame["videoId"].(string)
@@ -1155,98 +1182,105 @@ func applyControl(p *party.Party, member *party.Member, action string, frame map
 			}
 		}
 		if vid == "" {
-			return false, "missing_track", "queueRemove requires videoId or index"
+			return false, "missing_track", "queueRemove requires videoId or index", ""
 		}
 		if !p.Playback.RemoveUpcoming(&member.MemberId, vid) {
-			return false, "not_found", "Track is not in the upcoming queue"
+			return false, "not_found", "Track is not in the upcoming queue", ""
 		}
-		return true, "", ""
+		return true, "", "", ""
 
 	case protocol.ActionQueueClear:
 		if !p.Playback.ClearUpcoming(&member.MemberId) {
-			return false, "no_upcoming", "No upcoming tracks to clear"
+			return false, "no_upcoming", "No upcoming tracks to clear", ""
 		}
-		return true, "", ""
+		return true, "", "", ""
 
 	case protocol.ActionQueueMove:
 		fromNum, okFrom := frame["fromIndex"].(float64)
 		toNum, okTo := frame["toIndex"].(float64)
 		if !okFrom || !okTo {
-			return false, "missing_indices", "queueMove requires fromIndex and toIndex"
+			return false, "missing_indices", "queueMove requires fromIndex and toIndex", ""
 		}
 		var videoId string
 		if v, ok := frame["videoId"].(string); ok {
 			videoId = v
 		}
 		if !p.Playback.MoveUpcoming(&member.MemberId, int(fromNum), int(toNum), videoId) {
-			return false, "invalid_move", "Invalid queue move indices"
+			return false, "invalid_move", "Invalid queue move indices", ""
 		}
-		return true, "", ""
+		return true, "", "", ""
 
 	case protocol.ActionNext:
 		if !p.Playback.Step(&member.MemberId, 1, &member.DisplayName) {
-			return false, "end_of_queue", "Already at the end of the queue."
+			return false, "end_of_queue", "Already at the end of the queue.", ""
 		}
-		return true, "", ""
+		return true, "", "", ""
 
 	case protocol.ActionPrevious:
 		if !p.Playback.Step(&member.MemberId, -1, &member.DisplayName) {
-			return false, "start_of_queue", "Already at the beginning of the queue."
+			return false, "start_of_queue", "Already at the beginning of the queue.", ""
 		}
-		return true, "", ""
+		return true, "", "", ""
 
 	case protocol.ActionSetMaxMembers:
 		value, ok := frame["maxMembers"].(float64)
-		if !ok { return false, "invalid_capacity", "Choose a party size between 2 and 10." }
+		if !ok {
+			return false, "invalid_capacity", "Choose a party size between 2 and 10.", ""
+		}
 		if err := p.SetMaxMembers(member, int(value)); err != nil {
 			pe := err.(*party.PartyError)
-			return false, pe.Code, pe.Message
+			return false, pe.Code, pe.Message, ""
 		}
-		return true, "", ""
+		return true, "", "", ""
 
 	case protocol.ActionSetAutoplay:
 		enabled, ok := frame["enabled"].(bool)
 		if !ok {
-			return false, "invalid_autoplay", "AutoPlay must be enabled or disabled."
+			return false, "invalid_autoplay", "AutoPlay must be enabled or disabled.", ""
 		}
 		p.Playback.SetAutoplay(&member.MemberId, enabled)
-		return true, "", ""
+		return true, "", "", ""
 
 	case protocol.ActionSetHostOnlyControl:
 		enabled, ok := frame["enabled"].(bool)
 		if !ok {
-			return false, "invalid_control_policy", "Host-only control must be enabled or disabled."
+			return false, "invalid_control_policy", "Host-only control must be enabled or disabled.", ""
 		}
 		if err := p.SetHostOnlyControl(member, enabled); err != nil {
 			pe := err.(*party.PartyError)
-			return false, pe.Code, pe.Message
+			return false, pe.Code, pe.Message, ""
 		}
-		return true, "", ""
+		return true, "", "", ""
 
 	case protocol.ActionKick:
 		targetID, _ := frame["memberId"].(string)
-		if !member.IsHost { return false, "host_only", "Only the host can remove listeners." }
-		if targetID == "" || targetID == member.MemberId { return false, "invalid_member", "Choose another listener to remove." }
-		if p.Remove(targetID) == nil { return false, "not_found", "That listener is no longer in this party." }
-		hubInst.Send(p.Code, targetID, map[string]interface{}{
-			"type":    protocol.FrameBye,
-			"reason":  "kicked",
-			"message": "The host removed you from this party.",
-		})
-		hubInst.CloseMember(p.Code, targetID)
-		return true, "", ""
+		if !member.IsHost {
+			return false, "host_only", "Only the host can remove listeners.", ""
+		}
+		if targetID == "" || targetID == member.MemberId {
+			return false, "invalid_member", "Choose another listener to remove.", ""
+		}
+		if p.Remove(targetID) == nil {
+			return false, "not_found", "That listener is no longer in this party.", ""
+		}
+		return true, "", "", targetID
 
 	default:
-		return false, "unknown_action", fmt.Sprintf("Unknown control action '%s'", action)
+		return false, "unknown_action", fmt.Sprintf("Unknown control action '%s'", action), ""
 	}
 }
 
 // Frame builders
 
 func stateFrame(p *party.Party) map[string]interface{} {
+	playback := p.Playback.ToWire(clock.NowMs())
+	playback["track"] = cloneTrack(p.Playback.Track)
+	playback["updatedBy"] = cloneStringPointer(p.Playback.UpdatedBy)
+	playback["startedBy"] = cloneStringPointer(p.Playback.StartedBy)
+	playback["startedByName"] = cloneStringPointer(p.Playback.StartedByName)
 	return map[string]interface{}{
 		"type":     protocol.FrameState,
-		"playback": p.Playback.ToWire(clock.NowMs()),
+		"playback": playback,
 		"serverMs": clock.NowMs(),
 	}
 }
@@ -1260,35 +1294,60 @@ func activityFrame(member *party.Member, action string, frame map[string]interfa
 	}
 	switch action {
 	case protocol.ActionSetTrack:
-		if title := trackTitle(frame["track"]); title != "" { detail = "Changed the song to \"" + title + "\"" }
+		if title := trackTitle(frame["track"]); title != "" {
+			detail = "Changed the song to \"" + title + "\""
+		}
 	case protocol.ActionQueueAdd:
 		if tracks, ok := frame["tracks"].([]interface{}); ok && len(tracks) > 0 {
 			title := trackTitle(tracks[0])
 			if title != "" {
-				if len(tracks) == 1 { detail = "Added \"" + title + "\" to the queue" } else { detail = fmt.Sprintf("Added \"%s\" and %d more to the queue", title, len(tracks)-1) }
+				if len(tracks) == 1 {
+					detail = "Added \"" + title + "\" to the queue"
+				} else {
+					detail = fmt.Sprintf("Added \"%s\" and %d more to the queue", title, len(tracks)-1)
+				}
 			}
 		}
 	case protocol.ActionSetQueue:
-		if tracks, ok := frame["queue"].([]interface{}); ok { detail = fmt.Sprintf("Replaced the queue with %d tracks", len(tracks)) }
-	case protocol.ActionQueueRemove: detail = "Removed a track from the queue"
-	case protocol.ActionQueueClear: detail = "Cleared upcoming tracks"
-	case protocol.ActionQueueMove: detail = "Reordered the upcoming queue"
-	case protocol.ActionNext: detail = "Skipped to the next song"
-	case protocol.ActionPrevious: detail = "Went back to the previous song"
-	case protocol.ActionPlay: detail = "Started playback"
-	case protocol.ActionPause: detail = "Paused playback"
-	case protocol.ActionSeek: detail = "Changed the playback position"
-	case protocol.ActionKick: detail = "Removed a listener from the party"
-	case protocol.ActionSetMaxMembers: detail = "Changed the party size"
-	case protocol.ActionSetAutoplay: detail = "Changed AutoPlay"
+		if tracks, ok := frame["queue"].([]interface{}); ok {
+			detail = fmt.Sprintf("Replaced the queue with %d tracks", len(tracks))
+		}
+	case protocol.ActionQueueRemove:
+		detail = "Removed a track from the queue"
+	case protocol.ActionQueueClear:
+		detail = "Cleared upcoming tracks"
+	case protocol.ActionQueueMove:
+		detail = "Reordered the upcoming queue"
+	case protocol.ActionNext:
+		detail = "Skipped to the next song"
+	case protocol.ActionPrevious:
+		detail = "Went back to the previous song"
+	case protocol.ActionPlay:
+		detail = "Started playback"
+	case protocol.ActionPause:
+		detail = "Paused playback"
+	case protocol.ActionSeek:
+		detail = "Changed the playback position"
+	case protocol.ActionKick:
+		detail = "Removed a listener from the party"
+	case protocol.ActionSetMaxMembers:
+		detail = "Changed the party size"
+	case protocol.ActionSetAutoplay:
+		detail = "Changed AutoPlay"
 	}
 	return map[string]interface{}{"type": protocol.FrameActivity, "action": action, "by": member.DisplayName, "detail": detail, "atMs": clock.NowMs()}
 }
 
 func queueFrame(p *party.Party) map[string]interface{} {
+	queue := p.Playback.QueueToWire()
+	items := make([]*party.Track, len(p.Playback.Queue))
+	for i, track := range p.Playback.Queue {
+		items[i] = cloneTrack(track)
+	}
+	queue["items"] = items
 	return map[string]interface{}{
 		"type":     protocol.FrameQueue,
-		"queue":    p.Playback.QueueToWire(),
+		"queue":    queue,
 		"serverMs": clock.NowMs(),
 	}
 }
@@ -1296,7 +1355,7 @@ func queueFrame(p *party.Party) map[string]interface{} {
 func membersFrame(p *party.Party) map[string]interface{} {
 	membersList := make([]map[string]interface{}, 0, len(p.Members))
 	for _, m := range p.Members {
-		membersList = append(membersList, m.ToWire())
+		membersList = append(membersList, memberWireSnapshot(m))
 	}
 	return map[string]interface{}{
 		"type":            protocol.FrameMembers,
@@ -1305,6 +1364,57 @@ func membersFrame(p *party.Party) map[string]interface{} {
 		"hostOnlyControl": p.HostOnlyControl,
 		"serverMs":        clock.NowMs(),
 	}
+}
+
+func partyWireSnapshot(p *party.Party) map[string]interface{} {
+	wire := p.ToWire()
+	if members, ok := wire["members"].([]map[string]interface{}); ok {
+		for _, member := range members {
+			if avatar, ok := member["avatarUrl"].(*string); ok {
+				member["avatarUrl"] = cloneStringPointer(avatar)
+			}
+		}
+	}
+	playback := wire["playback"].(map[string]interface{})
+	playback["track"] = cloneTrack(p.Playback.Track)
+	playback["updatedBy"] = cloneStringPointer(p.Playback.UpdatedBy)
+	playback["startedBy"] = cloneStringPointer(p.Playback.StartedBy)
+	playback["startedByName"] = cloneStringPointer(p.Playback.StartedByName)
+
+	queue := wire["queue"].(map[string]interface{})
+	items := make([]*party.Track, len(p.Playback.Queue))
+	for i, track := range p.Playback.Queue {
+		items[i] = cloneTrack(track)
+	}
+	queue["items"] = items
+	return wire
+}
+
+func memberWireSnapshot(member *party.Member) map[string]interface{} {
+	wire := member.ToWire()
+	wire["avatarUrl"] = cloneStringPointer(member.AvatarUrl)
+	return wire
+}
+
+func cloneTrack(track *party.Track) *party.Track {
+	if track == nil {
+		return nil
+	}
+	copy := *track
+	copy.ThumbnailUrl = cloneStringPointer(track.ThumbnailUrl)
+	if track.DurationMs != nil {
+		duration := *track.DurationMs
+		copy.DurationMs = &duration
+	}
+	return &copy
+}
+
+func cloneStringPointer(value *string) *string {
+	if value == nil {
+		return nil
+	}
+	copy := *value
+	return &copy
 }
 
 // Background Heartbeat Ticker

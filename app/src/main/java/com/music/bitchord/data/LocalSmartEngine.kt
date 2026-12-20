@@ -43,21 +43,8 @@ object LocalSmartEngine {
         "A" to 9, "A♯" to 10, "B♭" to 10, "A#" to 10, "Bb" to 10, "B" to 11,
     )
 
-    @Volatile
-    private var analysisStoreInstance: Pair<String, AnalysisStore>? = null
-
-    private fun analysisStore(context: Context): AnalysisStore {
-        val dir = context.filesDir
-        val path = dir.absolutePath
-        analysisStoreInstance?.takeIf { it.first == path }?.second?.let { return it }
-        return synchronized(this) {
-            analysisStoreInstance?.takeIf { it.first == path }?.second ?: run {
-                val created = AnalysisStore { dir }
-                analysisStoreInstance = path to created
-                created
-            }
-        }
-    }
+    private fun analysisStore(context: Context): AnalysisStore =
+        AnalysisStore.shared(context.filesDir)
 
     private data class AudioFeatures(
         val bpm: Double,

@@ -6,6 +6,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.time.YearMonth
+import java.util.regex.Pattern
 
 /**
  * The listening of this account's *other* devices, as last downloaded.
@@ -63,17 +64,19 @@ object PeerListening {
     /** Every month any other device has listening in. */
     fun months(): Set<YearMonth> = peers()
         .flatMap { it.months.keys }
-        .mapNotNull { runCatching { YearMonth.parse(it) }.getOrNull() }
+        .mapNotNull { runCatching { YearMonth.parse(canonicalMonth(it)) }.getOrNull() }
         .toSet()
 
     /** Each other device's copy of [month], for adding into a Replay. */
     fun buckets(month: String): List<StoredBucket> = synchronized(lock) {
+        val safeMonth = canonicalMonth(month)
         if (!ready) return emptyList()
         root.listFiles()?.filter { it.isDirectory }?.mapNotNull { dir ->
-            val file = File(dir, "$month.json")
+            if (!isValidDeviceId(dir.name)) return@mapNotNull null
+            val file = File(dir, "$safeMonth.json")
             if (!file.exists()) return@mapNotNull null
             runCatching { BucketMath.decode(file.readBytes()) }
-                .onFailure { Log.w(TAG, "Discarding unreadable ${dir.name}/$month", it) }
+                .onFailure { Log.w(TAG, "Discarding unreadable ${dir.name}/$safeMonth", it) }
                 .getOrNull()
         }.orEmpty()
     }
@@ -85,16 +88,17 @@ object PeerListening {
      */
     fun putMonth(deviceId: String, name: String, updatedAt: Long, month: String, bytes: ByteArray, md5: String) {
         synchronized(lock) {
+            val safeMonth = canonicalMonth(month)
             val dir = dir(deviceId)
-            val file = File(dir, "$month.json")
-            val temporary = File(dir, "$month.json.tmp")
+            val file = File(dir, "$safeMonth.json")
+            val temporary = File(dir, "$safeMonth.json.tmp")
             temporary.writeBytes(bytes)
             if (!temporary.renameTo(file)) {
                 file.delete()
                 temporary.renameTo(file)
             }
             val index = readIndex(dir) ?: Peer(deviceId)
-            writeIndex(dir, index.copy(name = name, updatedAt = updatedAt, months = index.months + (month to md5)))
+            writeIndex(dir, index.copy(name = name, updatedAt = updatedAt, months = index.months + (safeMonth to md5)))
         }
     }
 
@@ -111,15 +115,18 @@ object PeerListening {
     fun removeMonth(deviceId: String, month: String) {
         synchronized(lock) {
             if (!ready) return
+            requireValidDeviceId(deviceId)
+            val safeMonth = canonicalMonth(month)
             val dir = File(root, deviceId)
-            File(dir, "$month.json").delete()
-            readIndex(dir)?.let { writeIndex(dir, it.copy(months = it.months - month)) }
+            File(dir, "$safeMonth.json").delete()
+            readIndex(dir)?.let { writeIndex(dir, it.copy(months = it.months - safeMonth)) }
         }
     }
 
     /** Forgets [deviceId] entirely — removed from Drive, or now this phone. */
     fun removeDevice(deviceId: String) {
         synchronized(lock) {
+            requireValidDeviceId(deviceId)
             if (ready) File(root, deviceId).deleteRecursively()
         }
     }
@@ -132,11 +139,23 @@ object PeerListening {
     }
 
     private fun dir(deviceId: String): File {
-        require(deviceId.isNotBlank() && deviceId.none { it == '/' || it == '\\' || it == '.' }) {
-            "Not a device id: $deviceId"
-        }
+        requireValidDeviceId(deviceId)
         return File(root, deviceId).apply { mkdirs() }
     }
+
+    private fun requireValidDeviceId(deviceId: String) {
+        require(isValidDeviceId(deviceId)) { "Not a device id: $deviceId" }
+    }
+
+    private fun isValidDeviceId(deviceId: String): Boolean =
+        deviceId.length in 1..128 && DEVICE_ID_PATTERN.matcher(deviceId).matches()
+
+    private fun canonicalMonth(month: String): String =
+        YearMonth.parse(month).toString().also {
+            require(it == month) { "Not a canonical month: $month" }
+        }
+
+    private val DEVICE_ID_PATTERN = Pattern.compile("[A-Za-z0-9_-]+")
 
     private fun readIndex(dir: File): Peer? {
         val file = File(dir, INDEX)
