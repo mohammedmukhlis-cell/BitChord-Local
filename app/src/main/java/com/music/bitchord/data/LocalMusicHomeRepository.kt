@@ -745,7 +745,7 @@ internal fun <T> groupByNormalizedLocalName(
         groups.getOrPut(label.normalizedLocalNameKey()) { mutableListOf() }.add(label to item)
     }
     return groups.values.map { entries ->
-        val displayName = entries.groupingBy { it.first }.eachCount().entries.maxByOrNull { it.value }!!.key
+        val displayName = entries.groupingBy { it.first }.eachCount().entries.maxByOrNull { it.value }?.key ?: entries.first().first
         displayName to entries.map { it.second }
     }
 }

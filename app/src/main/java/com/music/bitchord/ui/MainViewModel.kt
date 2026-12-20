@@ -19,6 +19,7 @@ import com.music.bitchord.auth.adjacentProfile
 import com.music.bitchord.data.AppUpdateChecker
 import com.music.bitchord.data.LocalMediaRepository
 import com.music.bitchord.data.LocalMusicHomeRepository
+import com.music.bitchord.data.NormalizedTrackLookup
 import com.music.bitchord.data.groupByNormalizedLocalName
 import com.music.bitchord.data.normalizedLocalNameKey
 import com.music.bitchord.data.LocalDailyMixStore
@@ -147,6 +148,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun findLocalSong(videoId: String): Song? =
         _localShelfSongs.values.flatten().firstOrNull { it.videoId == videoId }
             ?: (_librarySongs.value as? UiState.Success)?.data?.firstOrNull { it.videoId == videoId }
+    fun findLocalShelfForSong(videoId: String): List<Song>? =
+        _localShelfSongs.values.firstOrNull { songs -> songs.any { it.videoId == videoId } }
 
     suspend fun findLocalBrowseTarget(name: String, type: BrowseType): BrowseItem? {
         val clean = name.trim()
@@ -2148,10 +2151,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     // 2. Heavy Rotation placard
                     val weekly = ListeningStats.getWeeklyListeningTracks(limit = 10)
                     if (weekly.isNotEmpty()) {
+                        val titleArtistLookup = NormalizedTrackLookup(allLocal, Song::title, Song::artist)
                         val hrSongs = weekly.mapNotNull { entry ->
-                            songMap[entry.id] ?: allLocal.firstOrNull { s ->
-                                s.title.equals(entry.title, ignoreCase = true) && s.artist.equals(entry.artist, ignoreCase = true)
-                            }
+                            songMap[entry.id] ?: titleArtistLookup[entry.title, entry.artist]
                         }
                         if (hrSongs.isNotEmpty()) {
                             val topCover = hrSongs.firstOrNull { !it.thumbnailUrl.isNullOrBlank() }?.thumbnailUrl
@@ -2205,7 +2207,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         // one at the tail.
         _homePendingShelves.value = 1 + YtMusicRepository.HOME_SUPPLEMENT_BROWSE_IDS.size
         viewModelScope.launch {
-            getApplication<BitChordApplication>().awaitBackgroundInit()
+            (getApplication<Application>() as? BitChordApplication)?.awaitBackgroundInit()
             loadTopPicks(identity, rebuild = false)
             launch {
                 try {
@@ -2784,7 +2786,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _searchScrollReset.value += 1
         _addonResults.value = UiState.Loading
         addonSearchJob = viewModelScope.launch {
-            getApplication<BitChordApplication>().awaitBackgroundInit()
+            (getApplication<Application>() as? BitChordApplication)?.awaitBackgroundInit()
             // Every enabled addon, including ones the connection's quality setting
             // skips for playback: their rows are still worth seeing, and the
             // search page dims them and says why on a tap — see `isBlocked` there.
@@ -2935,7 +2937,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private fun startSearchPipeline() = viewModelScope.launch {
         searchRequests
             .collectLatest { request ->
-                getApplication<BitChordApplication>().awaitBackgroundInit()
+                (getApplication<Application>() as? BitChordApplication)?.awaitBackgroundInit()
                 val key = cacheKey(request.query, request.filter)
                 // Something to look at immediately: the exact answer if this
                 // query has been run before, otherwise the closest earlier
@@ -3034,7 +3036,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         suggestRequests
             .debounce(SUGGEST_DEBOUNCE_MS)
             .collectLatest { input ->
-                getApplication<BitChordApplication>().awaitBackgroundInit()
+                (getApplication<Application>() as? BitChordApplication)?.awaitBackgroundInit()
                 if (!stillWanted(input)) return@collectLatest
                 val fetched = YtMusicRepository.searchSuggestions(input).getOrNull()
                     ?: return@collectLatest
@@ -3055,7 +3057,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         suggestRequests
             .debounce(TYPEAHEAD_MEDIA_DEBOUNCE_MS)
             .collectLatest { input ->
-                getApplication<BitChordApplication>().awaitBackgroundInit()
+                (getApplication<Application>() as? BitChordApplication)?.awaitBackgroundInit()
                 if (input.isBlank()) {
                     _typeaheadResults.value = emptyList()
                     return@collectLatest
@@ -3458,8 +3460,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         )
                     }
                 sections = listOfNotNull(albumShelf, similarArtists)
-                val albumCount = songs.mapNotNull { it.albumName?.takeIf(String::isNotBlank) }.distinct().size
-                credit = if (albumCount > 0) "$albumCount albums • ${songs.size} tracks" else "${songs.size} tracks"
+                val albumCount = songs.mapNotNull {
+                    it.albumName?.takeIf(String::isNotBlank)?.normalizedLocalNameKey()
+                }.distinct().size
+                val albumLabel = if (albumCount == 1) "1 album" else "$albumCount albums"
+                credit = if (albumCount > 0) "$albumLabel • ${songs.size} tracks" else "${songs.size} tracks"
                 artwork = songs.firstOrNull { !it.thumbnailUrl.isNullOrBlank() }?.thumbnailUrl
             }
             // Named by the store rather than by whatever opened it, which
@@ -3820,10 +3825,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 val weekly = ListeningStats.getWeeklyListeningTracks(limit = 30)
                 val allLocal = LocalMediaRepository.getLocalMusic(context)
                 val songMap = allLocal.associateBy { it.videoId }
+                val titleArtistLookup = NormalizedTrackLookup(allLocal, Song::title, Song::artist)
                 val songs = weekly.mapNotNull { entry ->
-                    songMap[entry.id] ?: allLocal.firstOrNull { s ->
-                        s.title.equals(entry.title, ignoreCase = true) && s.artist.equals(entry.artist, ignoreCase = true)
-                    }
+                    songMap[entry.id] ?: titleArtistLookup[entry.title, entry.artist]
                 }
                 nonEmpty(songs) { "No heavy rotation tracks" }
             }
@@ -3854,20 +3858,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             browseId == "local:explore:mostplayed" -> {
                 val allLocal = LocalMediaRepository.getLocalMusic(context)
                 val songMap = allLocal.associateBy { it.videoId }
+                val titleArtistLookup = NormalizedTrackLookup(allLocal, Song::title, Song::artist)
                 val songs = ListeningStats.getAllTimeTopTracks(limit = 40).mapNotNull { entry ->
-                    songMap[entry.id] ?: allLocal.firstOrNull { s ->
-                        s.title.equals(entry.title, ignoreCase = true) && s.artist.equals(entry.artist, ignoreCase = true)
-                    }
+                    songMap[entry.id] ?: titleArtistLookup[entry.title, entry.artist]
                 }.distinctBy { it.videoId }
                 nonEmpty(songs.ifEmpty { allLocal.take(30) }) { text(R.string.no_local_audio_found) }
             }
             browseId == "local:explore:discover" -> {
                 val allLocal = LocalMediaRepository.getLocalMusic(context)
                 val songMap = allLocal.associateBy { it.videoId }
+                val titleArtistLookup = NormalizedTrackLookup(allLocal, Song::title, Song::artist)
                 val forgotten = ListeningStats.getForgottenFavorites(limit = 25, notPlayedDays = 14).mapNotNull { entry ->
-                    songMap[entry.id] ?: allLocal.firstOrNull { s ->
-                        s.title.equals(entry.title, ignoreCase = true) && s.artist.equals(entry.artist, ignoreCase = true)
-                    }
+                    songMap[entry.id] ?: titleArtistLookup[entry.title, entry.artist]
                 }
                 val stats = runCatching { ListeningStats.allTrackEntriesSnapshot() }.getOrElse { emptyMap() }
                 val unplayed = allLocal.filter { (stats[it.videoId]?.plays ?: 0) == 0 }.shuffled()

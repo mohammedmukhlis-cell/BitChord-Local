@@ -1063,6 +1063,7 @@ private fun BitChordApp(
     // it, and reset with the page so a filter never follows you to the next one.
     var detailSearching by rememberSaveable(topDetail?.browseId) { mutableStateOf(false) }
     val likeStatuses by viewModel.likeStatuses.collectAsStateWithLifecycle()
+    val localLikedIds by com.music.bitchord.data.LocalFavoritesStore.likedSongIds.collectAsStateWithLifecycle()
     // A device file's heart is the device's Liked playlist, not a YouTube
     // rating: the file has no identity there to rate. One rule for every
     // surface that draws a heart — the player and the track menu alike.
@@ -1074,15 +1075,20 @@ private fun BitChordApp(
         when {
             // Device files and downloaded non-YouTube sources use the offline liked list.
             song.usesDeviceLikes(signedIn) ->
-                if ((uri != null && uri in offlineLiked) || com.music.bitchord.data.LocalFavoritesStore.isLiked(song.videoId)) LikeStatus.LIKE else LikeStatus.INDIFFERENT
-            com.music.bitchord.data.LocalFavoritesStore.isLiked(song.videoId) -> LikeStatus.LIKE
+                if ((uri != null && uri in offlineLiked) || song.videoId in localLikedIds) LikeStatus.LIKE else LikeStatus.INDIFFERENT
+            song.videoId in localLikedIds -> LikeStatus.LIKE
             else -> likeStatuses[song.videoId] ?: LikeStatus.INDIFFERENT
         }
     }
     val toggleLikeOf: (Song) -> Unit = { song ->
-        com.music.bitchord.data.LocalFavoritesStore.toggleLike(song.videoId)
+        val targetLiked = likeStatusOf(song) != LikeStatus.LIKE
+        com.music.bitchord.data.LocalFavoritesStore.setLiked(song.videoId, targetLiked)
         // YouTube downloads retain their account identity.
-        if (song.usesDeviceLikes(signedIn)) OfflinePlaylists.toggleLike(song) else viewModel.toggleLike(song.videoId)
+        if (song.usesDeviceLikes(signedIn)) {
+            if (OfflinePlaylists.isLiked(song) != targetLiked) OfflinePlaylists.toggleLike(song)
+        } else if ((likeStatuses[song.videoId] == LikeStatus.LIKE) != targetLiked) {
+            viewModel.toggleLike(song.videoId)
+        }
     }
     // Which tracks are being held on YouTube's own upload, so the player's menu
     // offers the way back out of a revert rather than the revert again.
@@ -3617,8 +3623,9 @@ private fun BitChordApp(
                                         if (localSong != null) {
                                             val libSongs = viewModel.getLocalShelfSongs("In your library")
                                             val idx = libSongs?.indexOfFirst { it.videoId == localSong.videoId } ?: -1
+                                            val queue = libSongs?.takeIf { idx >= 0 } ?: listOf(localSong)
                                             playFrom(
-                                                if (idx >= 0) libSongs!! else listOf(localSong),
+                                                queue,
                                                 if (idx >= 0) idx else 0,
                                                 QueueSource(page.title, PlaybackSourceType.BROWSE, page.browseId),
                                             )
@@ -3816,9 +3823,11 @@ private fun BitChordApp(
                                             val vid = item.videoId
                                             val localSong = vid?.let(viewModel::findLocalSong)
                                             if (localSong != null) {
+                                                val shelfSongs = viewModel.findLocalShelfForSong(localSong.videoId)
+                                                val songIndex = shelfSongs?.indexOfFirst { it.videoId == localSong.videoId } ?: -1
                                                 playFrom(
-                                                    listOf(localSong),
-                                                    0,
+                                                    shelfSongs?.takeIf { songIndex >= 0 } ?: listOf(localSong),
+                                                    songIndex.takeIf { it >= 0 } ?: 0,
                                                     QueueSource(
                                                         category.title,
                                                         PlaybackSourceType.EXPLORE,

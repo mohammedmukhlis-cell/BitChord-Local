@@ -984,21 +984,26 @@ object ListeningStats {
     suspend fun allTrackEntriesSnapshot(): Map<String, TrackEntry> = withContext(Dispatchers.IO) {
         if (!ready) return@withContext emptyMap()
         flushAndAwait()
-        val ver = synchronized(lock) { statsVersion }
+        val (ver, openMonth, openTracks) = synchronized(lock) {
+            Triple(
+                statsVersion,
+                open?.key,
+                open?.tracks?.values?.map { it.copy() }.orEmpty(),
+            )
+        }
         allTracksSnapshotCache?.takeIf { it.first == ver }?.second?.let { return@withContext it }
 
         val allTracks = HashMap<String, TrackEntry>()
         for (m in months()) {
+            if (m.toString() == openMonth) continue
             read(m.toString())?.tracks?.forEach { t ->
                 allTracks.merge(t.id, t.copy()) { a, b -> a.also { it.absorb(b) } }
             }
         }
-        val finalVer = synchronized(lock) {
-            open?.tracks?.values?.forEach { t ->
-                allTracks.merge(t.id, t.copy()) { a, b -> a.also { it.absorb(b) } }
-            }
-            statsVersion
+        openTracks.forEach { track ->
+            allTracks.merge(track.id, track) { a, b -> a.also { it.absorb(b) } }
         }
+        val finalVer = synchronized(lock) { statsVersion }
         if (finalVer == ver) {
             allTracksSnapshotCache = finalVer to allTracks
         }
