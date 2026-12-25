@@ -79,4 +79,28 @@ class VersionComparisonTest {
         ).jsonArray
         assertNull(AppUpdateChecker.findPhoneUpdate(releases, emptyList(), "BitChord-Local-", "1.11.1"))
     }
+
+    @Test
+    fun `phone prefers the newest release that actually has the APK`() {
+        val releases = Json.parseToJsonElement(
+            """
+            [
+              {"tag_name":"v1.12.0","draft":false,"prerelease":false,"html_url":"https://x/new","assets":[]},
+              {"tag_name":"v1.11.2","draft":false,"prerelease":false,"html_url":"https://x/old","assets":[
+                {"name":"BitChord-Local-v1.11.2.apk","browser_download_url":"https://x/apk","state":"uploaded"}
+              ]}
+            ]
+            """.trimIndent(),
+        ).jsonArray
+        val update = AppUpdateChecker.findPhoneUpdate(releases, emptyList(), "BitChord-Local-", "1.11.1")
+        assertEquals("1.11.2", update?.version)
+        assertEquals("BitChord-Local-v1.11.2.apk", update?.asset?.name)
+    }
+
+    @Test
+    fun `a local hotfix install is not treated as a GitHub beta`() {
+        assertEquals(false, AppUpdateChecker.isPrereleaseInstall("1.11.1-local.2"))
+        assertEquals(true, AppUpdateChecker.isPrereleaseInstall("1.11.1-beta2"))
+        assertEquals(false, AppUpdateChecker.isPrereleaseInstall("1.11.1"))
+    }
 }

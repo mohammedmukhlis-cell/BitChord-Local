@@ -164,7 +164,7 @@ object AppUpdateChecker {
             } ?: return@runCatching null
             val parsed = json.parseToJsonElement(body) as? JsonArray ?: return@runCatching null
             if (isTv) {
-                findTvUpdate(parsed, abis, prefix)
+                findTvUpdate(parsed, abis, prefix, currentVersion)
             } else {
                 findPhoneUpdate(parsed, abis, prefix, currentVersion)
             }
@@ -197,8 +197,9 @@ object AppUpdateChecker {
         prefix: String,
         currentVersion: String,
     ): Candidate? {
-        val considerPrerelease = parseVersion(currentVersion).preRelease.isNotEmpty()
-        var best: Candidate? = null
+        val considerPrerelease = isPrereleaseInstall(currentVersion)
+        var bestWithApk: Candidate? = null
+        var bestAny: Candidate? = null
         for (release in releases.filterIsInstance<JsonObject>()) {
             if (flagged(release, "draft")) continue
             if (flagged(release, "prerelease") && !considerPrerelease) continue
@@ -206,10 +207,23 @@ object AppUpdateChecker {
             val version = tag.removePrefix("v").removePrefix("V")
             if (version.firstOrNull()?.isDigit() != true) continue
             val candidate = Candidate(release, version, selectUpdateApk(release, supportedAbis, prefix))
-            if (best == null || isNewer(candidate.version, best.version)) best = candidate
+            if (bestAny == null || isNewer(candidate.version, bestAny.version)) bestAny = candidate
+            if (candidate.asset != null &&
+                (bestWithApk == null || isNewer(candidate.version, bestWithApk.version))
+            ) {
+                bestWithApk = candidate
+            }
         }
-        return best
+        return bestWithApk ?: bestAny
     }
+
+    /** GitHub betas are offered only to installs that are themselves a beta/rc, not a `-local.N` hotfix. */
+    internal fun isPrereleaseInstall(version: String): Boolean {
+        val first = parseVersion(version).preRelease.firstOrNull() as? PreId.Text ?: return false
+        return first.prefix in PRE_RELEASE_MARKERS
+    }
+
+    private val PRE_RELEASE_MARKERS = setOf("alpha", "beta", "rc", "dev", "preview")
 
     private fun flagged(release: JsonObject, key: String): Boolean =
         release[key]?.jsonPrimitive?.contentOrNull == "true"
@@ -226,17 +240,20 @@ object AppUpdateChecker {
         releases: JsonArray,
         supportedAbis: List<String>,
         prefix: String,
+        currentVersion: String = "",
     ): Candidate? {
+        val considerPrerelease = isPrereleaseInstall(currentVersion)
         var best: Candidate? = null
         for (release in releases.filterIsInstance<JsonObject>()) {
             // What `releases/latest` leaves out on its own.
             if (flagged(release, "draft")) continue
-            if (flagged(release, "prerelease")) continue
+            if (flagged(release, "prerelease") && !considerPrerelease) continue
             val asset = selectUpdateApk(release, supportedAbis, prefix) ?: continue
             val version = asset.name.substring(prefix.length)
                 .dropLast(".apk".length)
                 .substringBefore('_')
                 .removePrefix("v")
+                .removePrefix("V")
             if (version.firstOrNull()?.isDigit() != true) continue
             if (best == null || isNewer(version, best.version)) {
                 best = Candidate(release, version, asset)
@@ -604,7 +621,8 @@ object AppUpdateChecker {
         token.toLongOrNull()?.let { return PreId.Number(it) }
         val match = PRE_ID_WITH_NUMBER.matchEntire(token)
         return if (match != null) {
-            PreId.Text(match.groupValues[1].lowercase(), match.groupValues[2].toLong())
+            match.groupValues[2].toLongOrNull()?.let { PreId.Text(match.groupValues[1].lowercase(), it) }
+                ?: PreId.Text(token.lowercase(), null)
         } else {
             PreId.Text(token.lowercase(), null)
         }
