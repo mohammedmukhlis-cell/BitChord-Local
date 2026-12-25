@@ -312,9 +312,7 @@ object OfflinePlaylists {
      */
     private fun syncLikedFromImported(imported: List<OfflinePlaylist>) {
         imported.firstOrNull { it.isLiked }?.songs.orEmpty().forEach { song ->
-            if (!LocalFavoritesStore.isLiked(song.videoId)) {
-                LocalFavoritesStore.setLiked(song.videoId, true)
-            }
+            LocalFavoritesStore.setLiked(song.videoId, true)
         }
     }
 
