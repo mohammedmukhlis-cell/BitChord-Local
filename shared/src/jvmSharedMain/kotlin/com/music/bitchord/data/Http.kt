@@ -177,6 +177,23 @@ object Http {
         },
     )
 
+    /**
+     * Optional rewrite applied to every request on [transportClient] and
+     * [client]. Android uses this to carry LAN HTTP over a loopback bridge
+     * when the platform blocks cleartext to private addresses. Desktop leaves
+     * it unset.
+     *
+     * Installed *after* the WebDAV credential interceptor on [client], so
+     * auth still sees the original LAN host.
+     */
+    @Volatile
+    var requestRewriter: ((okhttp3.Request) -> okhttp3.Request)? = null
+
+    private val rewriteInterceptor = okhttp3.Interceptor { chain ->
+        val request = chain.request()
+        chain.proceed(requestRewriter?.invoke(request) ?: request)
+    }
+
     private val baseClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
@@ -203,7 +220,9 @@ object Http {
      * happens to match the configured WebDAV server must not receive its Basic
      * credential just because another subsystem is making the request.
      */
-    val transportClient: OkHttpClient = baseClient
+    val transportClient: OkHttpClient = baseClient.newBuilder()
+        .addInterceptor(rewriteInterceptor)
+        .build()
 
     /**
      * The shared client plus the WebDAV credential for requests aimed at the
@@ -212,6 +231,7 @@ object Http {
      */
     val client: OkHttpClient = baseClient.newBuilder()
         .addInterceptor(webDavInterceptor)
+        .addInterceptor(rewriteInterceptor)
         .build()
 
     /**

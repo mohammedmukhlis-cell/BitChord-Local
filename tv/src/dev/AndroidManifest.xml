@@ -5,5 +5,6 @@
     <application
         android:label="BitChord TV Dev"
         android:usesCleartextTraffic="true"
+        tools:remove="android:networkSecurityConfig"
         tools:replace="android:label,android:usesCleartextTraffic" />
 </manifest>

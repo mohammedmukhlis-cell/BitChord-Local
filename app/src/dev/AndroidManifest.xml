@@ -2,7 +2,11 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
+    <!-- Dev builds keep unrestricted cleartext so a public HTTP test server
+         still works. NSC would otherwise ignore usesCleartextTraffic. -->
     <application
         android:label="BitChord Dev"
-        tools:replace="android:label" />
+        android:usesCleartextTraffic="true"
+        tools:remove="android:networkSecurityConfig"
+        tools:replace="android:label,android:usesCleartextTraffic" />
 </manifest>
