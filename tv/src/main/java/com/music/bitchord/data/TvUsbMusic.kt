@@ -18,7 +18,7 @@ object TvUsbMusic {
     private const val MAX_DEPTH = 4
 
     private val audioExtensions = setOf(
-        "mp3", "m4a", "flac", "wav", "ogg", "opus", "aac", "webm", "3gp",
+        "mp3", "m4a", "flac", "wav", "aif", "aiff", "ogg", "opus", "aac", "webm", "3gp",
     )
 
     fun install() {
