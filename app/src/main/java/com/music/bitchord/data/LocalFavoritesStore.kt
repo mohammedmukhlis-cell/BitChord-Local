@@ -95,7 +95,9 @@ object LocalFavoritesStore {
             removedKeys to keys
         }
         removed.forEach { LikeState.set(it, LikeStatus.INDIFFERENT) }
-        LikeState.seedLiked(keysSnapshot)
+        // A restore replaces ratings. seedLiked would leave a song unliked
+        // earlier in this session stuck at INDIFFERENT.
+        keysSnapshot.forEach { LikeState.set(it, LikeStatus.LIKE) }
     }
 
     private fun persistLocked() {

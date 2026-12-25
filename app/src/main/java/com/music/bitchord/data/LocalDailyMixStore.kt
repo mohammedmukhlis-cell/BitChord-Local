@@ -44,6 +44,7 @@ object LocalDailyMixStore {
     @Volatile private var cachedMixes: List<DailyMix>? = null
     @Volatile private var cachedEpochDay: Long = -1L
     @Volatile private var cacheFile: File? = null
+    @Volatile private var diskCacheFile: File? = null
     private val generationMutex = Mutex()
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val cacheGeneration = AtomicLong()
@@ -67,15 +68,23 @@ object LocalDailyMixStore {
     fun leadArtistOf(rawArtist: String): String = splitArtistCredits(rawArtist).firstOrNull().orEmpty()
 
     fun invalidateCache() {
-        val file = synchronized(cacheLock) {
-            cacheGeneration.incrementAndGet()
+        val generation = synchronized(cacheLock) {
+            val next = cacheGeneration.incrementAndGet()
             cachedMixes = null
             cachedEpochDay = -1L
-            cacheFile.also { cacheFile = null }
+            cacheFile = null
+            next
         }
+        // Disk delete stays off the caller and under the same mutex as reads,
+        // and only removes a file written before this invalidation.
         ioScope.launch {
-            if (file?.exists() == true && !file.delete()) {
-                DebugLog.w("BitChord", "Could not delete the stale daily mix cache")
+            generationMutex.withLock {
+                val file = diskCacheFile ?: return@withLock
+                if (!file.exists()) return@withLock
+                val stored = runCatching { JSONObject(file.readText()).optLong("generation", 0L) }.getOrDefault(0L)
+                if (stored < generation && !file.delete()) {
+                    DebugLog.w("BitChord", "Could not delete the stale daily mix cache")
+                }
             }
         }
     }
@@ -90,13 +99,17 @@ object LocalDailyMixStore {
         if (allSongs.isEmpty()) return@withLock emptyList()
 
         // 1. Try reading disk cache for instant (<5ms) cold-start hydration
-        val file = File(context.filesDir, FILE_NAME).also { cacheFile = it }
+        val file = File(context.filesDir, FILE_NAME).also {
+            cacheFile = it
+            diskCacheFile = it
+        }
         if (file.exists()) {
             val restored = runCatching {
                 val json = JSONObject(file.readText())
                 val version = json.optInt("version", 1)
                 val epochDay = json.optLong("epochDay", -1L)
-                if (version == CACHE_VERSION && epochDay == today) {
+                val storedGeneration = json.optLong("generation", 0L)
+                if (version == CACHE_VERSION && epochDay == today && storedGeneration == generation) {
                     val songMap = allSongs.associateBy { it.videoId }
                     val mixesArray = json.optJSONArray("mixes") ?: JSONArray()
                     val result = mutableListOf<DailyMix>()
@@ -265,6 +278,7 @@ object LocalDailyMixStore {
             val root = JSONObject()
             root.put("version", CACHE_VERSION)
             root.put("epochDay", today)
+            root.put("generation", generation)
             val array = JSONArray()
             mixes.forEach { mix ->
                 val obj = JSONObject()

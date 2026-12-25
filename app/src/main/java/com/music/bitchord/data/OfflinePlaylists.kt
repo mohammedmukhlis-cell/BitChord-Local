@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.UUID
 
 /**
  * A playlist of files on this device, made in the Local Music folder's
@@ -116,13 +117,28 @@ object OfflinePlaylists {
 
     /** A new, empty playlist — or one holding [songs], when it was made to take them. */
     fun create(title: String, songs: List<Song> = emptyList()): OfflinePlaylist {
-        val playlist = OfflinePlaylist(
-            id = "p" + System.currentTimeMillis().toString(36),
-            title = title.trim(),
-            songs = songs.filter { it.localUri != null }.distinctBy { it.localUri }.map { it.stored() },
-        )
-        mutate { it + playlist }
+        lateinit var playlist: OfflinePlaylist
+        mutate { list ->
+            playlist = OfflinePlaylist(
+                id = newPlaylistId(list.mapTo(HashSet()) { it.id }),
+                title = title.trim(),
+                songs = songs.filter { it.localUri != null }.distinctBy { it.localUri }.map { it.stored() },
+            )
+            list + playlist
+        }
         return playlist
+    }
+
+    /**
+     * Collision-resistant playlist id. Time-based ids collided when two
+     * playlists were created in the same millisecond.
+     */
+    internal fun newPlaylistId(existingIds: Set<String> = emptySet()): String {
+        repeat(16) {
+            val id = "p" + UUID.randomUUID().toString().replace("-", "")
+            if (id !in existingIds && id != LIKED_ID) return id
+        }
+        return "p" + UUID.randomUUID().toString().replace("-", "") + System.nanoTime().toString(36)
     }
 
     class AddResult(val added: Int, val alreadyThere: Int)
@@ -285,6 +301,18 @@ object OfflinePlaylists {
         synchronized(lock) {
             prefs.edit().putString(KEY_PLAYLISTS, validated).apply()
             publish(imported)
+        }
+        runCatching { syncLikedFromImported(imported) }
+    }
+
+    /**
+     * Restored Liked songs have to land in [LocalFavoritesStore] and [LikeState]
+     * the same way [init] does. Backup restore can bring back a liked playlist
+     * whose tracks are missing from `localFavorites`.
+     */
+    private fun syncLikedFromImported(imported: List<OfflinePlaylist>) {
+        imported.firstOrNull { it.isLiked }?.songs.orEmpty().forEach { song ->
+            LocalFavoritesStore.setLiked(song.videoId, true)
         }
     }
 
