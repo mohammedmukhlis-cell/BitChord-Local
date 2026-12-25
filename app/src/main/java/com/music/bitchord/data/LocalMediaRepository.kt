@@ -22,6 +22,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
 
@@ -67,9 +68,12 @@ object LocalMediaRepository {
     // `mp4` only ever reaches this list as an audio row — MediaStore files a
     // video .mp4 under Video, not Audio — so it is the audio-only MP4s Dolby
     // and Apple music downloads come as (AC-4, E-AC-3, ALAC). `dsf`/`dff` are
-    // DSD, which DsdExtractor plays.
+    // DSD, which DsdExtractor plays. `wav`/`aif`/`aiff` are uncompressed PCM
+    // that ExoPlayer already decodes; leaving them out dropped those songs
+    // whenever non-music filtering was on.
     private val localMusicExtensions = setOf(
         "mp3", "m4a", "mp4", "flac", "ogg", "opus", "aac", "webm", "dsf", "dff",
+        "wav", "aif", "aiff",
     )
 
     private val nonMusicPathSegments = listOf(
@@ -592,7 +596,7 @@ object LocalMediaRepository {
 
     private fun String.removeAudioExtension(): String {
         val extension = substringAfterLast('.', "").lowercase(Locale.ROOT)
-        return if (extension in localMusicExtensions || extension == "wav") {
+        return if (extension in localMusicExtensions) {
             substringBeforeLast('.').ifBlank { this }
         } else {
             this
@@ -603,6 +607,7 @@ object LocalMediaRepository {
         val lower = name.lowercase(Locale.ROOT)
         return lower.endsWith(".mp3") || lower.endsWith(".m4a") ||
             lower.endsWith(".flac") || lower.endsWith(".wav") ||
+            lower.endsWith(".aif") || lower.endsWith(".aiff") ||
             lower.endsWith(".ogg") || lower.endsWith(".opus") ||
             lower.endsWith(".aac") || lower.endsWith(".webm") ||
             lower.endsWith(".3gp")
@@ -647,7 +652,7 @@ object LocalMediaRepository {
                 // MediaStore doesn't index. Media3 reads it for the notification,
                 // and only this makes the player show it too (#1352).
                 if (scanned?.artworkUrl == null) {
-                    embeddedArt = cachedEmbeddedArt(File(context.cacheDir, EMBEDDED_ART_DIR), uriStr, retriever.embeddedPicture)
+                    embeddedArt = cachedEmbeddedArt(File(context.filesDir, EMBEDDED_ART_DIR), uriStr, retriever.embeddedPicture)
                 }
             } finally {
                 retriever.release()
@@ -682,19 +687,25 @@ object LocalMediaRepository {
     /**
      * [picture] kept as a file under [dir], one per source [key], for Coil to
      * load like any other cover. Null when there is no picture, or it can't be
-     * written. Written once: the same file opened again reuses it.
-     *
-     * ponytail: lives in the cache, so Android may clear it; a like or playlist
-     * entry saved from here then shows no cover until the file is opened again.
+     * written. The name is a SHA-256 of [key] so two sources cannot collide
+     * on a 32-bit hash. Callers keep this under `filesDir`, not the cache, so
+     * a like or playlist entry still has its cover after Android reclaims
+     * cache space. A missing file is rewritten the next time the source is
+     * opened.
      */
     internal fun cachedEmbeddedArt(dir: File, key: String, picture: ByteArray?): String? {
         if (picture == null || picture.isEmpty()) return null
         return runCatching {
             dir.mkdirs()
-            val file = File(dir, "${key.hashCode().toUInt()}-${picture.size}.img")
-            if (!file.exists()) file.writeBytes(picture)
+            val file = File(dir, "${sha256Hex(key)}.img")
+            if (!file.exists() || file.length() != picture.size.toLong()) file.writeBytes(picture)
             "file://${file.absolutePath}"
         }.getOrNull()
+    }
+
+    internal fun sha256Hex(value: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(Locale.ROOT, it) }
     }
 
     private const val EMBEDDED_ART_DIR = "embedded_art"

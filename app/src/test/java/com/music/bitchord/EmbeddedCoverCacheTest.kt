@@ -23,6 +23,24 @@ class EmbeddedCoverCacheTest {
         assertArrayEquals(jpeg, file.readBytes())
         assertEquals(first, LocalMediaRepository.cachedEmbeddedArt(dir, "content://fm/song.mp3", jpeg))
         assertEquals(1, dir.listFiles()!!.size)
+        val expected = LocalMediaRepository.sha256Hex("content://fm/song.mp3") + ".img"
+        assertEquals(expected, file.name)
+    }
+
+    @Test
+    fun `two sources keep distinct files even when hashes would have collided`() {
+        val other = LocalMediaRepository.cachedEmbeddedArt(dir, "content://fm/other.mp3", jpeg)!!
+        val first = LocalMediaRepository.cachedEmbeddedArt(dir, "content://fm/song.mp3", jpeg)!!
+        assertEquals(2, dir.listFiles()!!.size)
+        org.junit.Assert.assertNotEquals(first, other)
+    }
+
+    @Test
+    fun `a missing cache file is rewritten on the next open`() {
+        val first = LocalMediaRepository.cachedEmbeddedArt(dir, "content://fm/song.mp3", jpeg)!!
+        File(first.removePrefix("file://")).delete()
+        val restored = LocalMediaRepository.cachedEmbeddedArt(dir, "content://fm/song.mp3", jpeg)!!
+        assertArrayEquals(jpeg, File(restored.removePrefix("file://")).readBytes())
     }
 
     @Test

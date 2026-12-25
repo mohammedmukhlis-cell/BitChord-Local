@@ -62,6 +62,20 @@ class LocalMediaFilterTest {
     }
 
     @Test
+    fun keepsUncompressedMusicFiles() {
+        for (name in listOf("Song.wav", "Song.aif", "Song.aiff")) {
+            assertTrue(
+                name,
+                LocalMediaRepository.isEligibleLocalMusic(
+                    durationMs = 180_000,
+                    displayName = name,
+                    path = "/storage/emulated/0/Music/$name",
+                ),
+            )
+        }
+    }
+
+    @Test
     fun keepsTracksTheScannerCouldNotTime() {
         // Fragmented-MP4 ALAC scans with duration 0, high-rate DSD with NULL
         // (read back as 0): an unknown length, not a short clip.
