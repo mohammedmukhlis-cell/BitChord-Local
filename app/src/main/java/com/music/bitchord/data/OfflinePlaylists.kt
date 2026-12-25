@@ -56,6 +56,7 @@ object OfflinePlaylists {
     private const val KEY_PLAYLISTS = "playlists_json"
 
     private lateinit var prefs: SharedPreferences
+    private var appContext: Context? = null
     private val lock = Any()
     private val io = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -74,7 +75,12 @@ object OfflinePlaylists {
         if (this::prefs.isInitialized) return
         this.likedTitle = likedTitle
         prefs = context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-        publish(load())
+        appContext = context.applicationContext
+        publish(load().map { playlist ->
+            playlist.copy(songs = playlist.songs.map { song ->
+                song.copy(thumbnailUrl = LocalMediaRepository.repairedArtworkUrl(context, song) ?: song.thumbnailUrl)
+            })
+        })
         _playlists.value.firstOrNull { it.isLiked }?.songs
             ?.forEach {
                 if (!LocalFavoritesStore.isLiked(it.videoId)) LocalFavoritesStore.setLiked(it.videoId, true)
@@ -284,7 +290,14 @@ object OfflinePlaylists {
         }.toString()
         synchronized(lock) {
             prefs.edit().putString(KEY_PLAYLISTS, validated).apply()
-            publish(imported)
+            val context = appContext
+            publish(
+                if (context == null) imported else imported.map { playlist ->
+                    playlist.copy(songs = playlist.songs.map { song ->
+                        song.copy(thumbnailUrl = LocalMediaRepository.repairedArtworkUrl(context, song) ?: song.thumbnailUrl)
+                    })
+                },
+            )
         }
     }
 

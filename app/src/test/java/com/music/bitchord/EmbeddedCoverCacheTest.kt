@@ -25,6 +25,7 @@ class EmbeddedCoverCacheTest {
         assertEquals(1, dir.listFiles()!!.size)
         val expected = LocalMediaRepository.sha256Hex("content://fm/song.mp3") + ".img"
         assertEquals(expected, file.name)
+        assertTrue(dir.listFiles()!!.none { it.name.endsWith(".tmp") })
     }
 
     @Test

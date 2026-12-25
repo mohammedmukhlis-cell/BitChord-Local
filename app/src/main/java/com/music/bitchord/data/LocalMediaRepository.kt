@@ -698,9 +698,47 @@ object LocalMediaRepository {
         return runCatching {
             dir.mkdirs()
             val file = File(dir, "${sha256Hex(key)}.img")
-            if (!file.exists() || file.length() != picture.size.toLong()) file.writeBytes(picture)
+            if (!file.exists() || file.length() != picture.size.toLong()) {
+                val temporary = File(dir, "${file.name}.tmp")
+                temporary.writeBytes(picture)
+                if (!temporary.renameTo(file)) {
+                    file.writeBytes(picture)
+                    temporary.delete()
+                }
+            }
             "file://${file.absolutePath}"
         }.getOrNull()
+    }
+
+    /**
+     * Rewrites a stored `file://` cover that still points at the old cache
+     * directory, or re-extracts it from [Song.localUri] when the file is gone.
+     */
+    fun repairedArtworkUrl(context: Context, song: Song): String? {
+        val thumb = song.thumbnailUrl ?: return null
+        if (!thumb.startsWith("file://")) return thumb
+        val current = File(thumb.removePrefix("file://"))
+        val durableDir = File(context.filesDir, EMBEDDED_ART_DIR)
+        val key = song.localUri ?: song.videoId
+        val durable = File(durableDir, "${sha256Hex(key)}.img")
+        if (durable.exists() && durable.length() > 0L) return "file://${durable.absolutePath}"
+        if (current.exists() && current.length() > 0L) {
+            return runCatching {
+                durableDir.mkdirs()
+                current.copyTo(durable, overwrite = true)
+                "file://${durable.absolutePath}"
+            }.getOrDefault(thumb)
+        }
+        val uri = song.localUri ?: return thumb
+        return runCatching {
+            val retriever = MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(context, Uri.parse(uri))
+                cachedEmbeddedArt(durableDir, uri, retriever.embeddedPicture) ?: thumb
+            } finally {
+                retriever.release()
+            }
+        }.getOrDefault(thumb)
     }
 
     internal fun sha256Hex(value: String): String {

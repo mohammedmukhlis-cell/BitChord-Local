@@ -729,7 +729,9 @@ class LocalMusicHomeRepository(private val context: Context) {
 
     private fun Song.isHiResLocal(): Boolean {
         val probe = (localPath ?: localUri ?: "").lowercase()
-        return probe.endsWith(".flac") || probe.endsWith(".dsf") || probe.endsWith(".dff") || probe.endsWith(".alac") || probe.endsWith(".wav")
+        return probe.endsWith(".flac") || probe.endsWith(".dsf") || probe.endsWith(".dff") ||
+            probe.endsWith(".alac") || probe.endsWith(".wav") ||
+            probe.endsWith(".aif") || probe.endsWith(".aiff")
     }
 }
 

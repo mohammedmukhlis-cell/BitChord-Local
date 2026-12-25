@@ -37,4 +37,6 @@
     <!-- Other devices' listening and what this one last uploaded: Drive sync's, and re-fetched from Drive. -->
     <exclude domain="file" path="listening-peers/" />
     <exclude domain="file" path="listening-synced/" />
+    <!-- Extracted covers are rebuilt from the audio files; they must not eat the 25 MB backup quota. -->
+    <exclude domain="file" path="embedded_art/" />
 </full-backup-content>
