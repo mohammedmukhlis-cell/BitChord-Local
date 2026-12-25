@@ -73,6 +73,8 @@ object LocalDailyMixStore {
             cachedEpochDay = -1L
             cacheFile.also { cacheFile = null }
         }
+        // Disk delete stays off the caller: settings toggles invoke this on
+        // the main thread. Memory is cleared above so the next read rebuilds.
         ioScope.launch {
             if (file?.exists() == true && !file.delete()) {
                 DebugLog.w("BitChord", "Could not delete the stale daily mix cache")
