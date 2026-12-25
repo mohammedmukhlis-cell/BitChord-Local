@@ -262,7 +262,7 @@ jobs:
       - name: Run Unit Tests
         if: steps.fetch-upstream.outputs.should_build == 'true'
         run: |
-          ./gradlew :app:testProdDebugUnitTest \
+          ./gradlew :app:testProdDebugUnitTest :tv:testProdDebugUnitTest :shared:jvmTest \
             --no-daemon \
             --parallel \
             --build-cache \
