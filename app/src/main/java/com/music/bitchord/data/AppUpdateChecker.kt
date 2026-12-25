@@ -86,8 +86,7 @@ object AppUpdateChecker {
     private val RELEASE_REPOS = listOf("mohammedmukhlis-cell/BitChord-Local")
 
     private fun releasesUrl(repo: String) = "https://api.github.com/repos/$repo/releases"
-    private fun latestReleaseUrl(repo: String) = "${releasesUrl(repo)}/latest"
-    /** Newest first; how far back the TV app looks for the last release that shipped it. */
+    /** Newest first; how far back phone and TV look for a matching release. */
     private fun recentReleasesUrl(repo: String) = "${releasesUrl(repo)}?per_page=30"
     private const val TV_APK_PREFIX = "BitChordTV-"
 
@@ -123,7 +122,7 @@ object AppUpdateChecker {
             val prefix = BuildConfig.UPDATE_APK_PREFIX
             val abis = Build.SUPPORTED_ABIS.toList()
             val isTv = prefix == TV_APK_PREFIX
-            val candidate = newest(RELEASE_REPOS.map { repo -> candidateFrom(repo, isTv, abis, prefix) })
+            val candidate = newest(RELEASE_REPOS.map { repo -> candidateFrom(repo, isTv, abis, prefix, BuildConfig.VERSION_NAME) })
                 ?: return@runCatching
             val release = candidate.release
             val url = release["html_url"]?.jsonPrimitive?.contentOrNull ?: return@runCatching
@@ -142,25 +141,32 @@ object AppUpdateChecker {
     }
 
     /**
-     * What one repo offers this app: its latest release, or for the TV app its
-     * newest TV APK. Null when the repo doesn't exist (yet), can't be reached,
-     * or has nothing for this app, so one repo's failure never hides the other.
+     * What one repo offers this app: the newest matching phone release, or for
+     * the TV app its newest TV APK. Both scan recent releases rather than
+     * `/releases/latest`, which GitHub omits for anything marked prerelease —
+     * a fork hotfix published that way would otherwise never reach phones.
+     * Null when the repo doesn't exist (yet), can't be reached, or has nothing
+     * for this app, so one repo's failure never hides the other.
      */
-    private fun candidateFrom(repo: String, isTv: Boolean, abis: List<String>, prefix: String): Candidate? =
+    private fun candidateFrom(
+        repo: String,
+        isTv: Boolean,
+        abis: List<String>,
+        prefix: String,
+        currentVersion: String,
+    ): Candidate? =
         runCatching {
             val request = Request.Builder()
-                .url(if (isTv) recentReleasesUrl(repo) else latestReleaseUrl(repo))
+                .url(recentReleasesUrl(repo))
                 .build()
             val body = Http.client.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) null else response.body?.string()
             } ?: return@runCatching null
-            val parsed = json.parseToJsonElement(body)
+            val parsed = json.parseToJsonElement(body) as? JsonArray ?: return@runCatching null
             if (isTv) {
-                findTvUpdate(parsed as? JsonArray ?: return@runCatching null, abis, prefix)
+                findTvUpdate(parsed, abis, prefix)
             } else {
-                val release = parsed as? JsonObject ?: return@runCatching null
-                val tag = release["tag_name"]?.jsonPrimitive?.contentOrNull ?: return@runCatching null
-                Candidate(release, tag.removePrefix("v"), selectUpdateApk(release, abis, prefix))
+                findPhoneUpdate(parsed, abis, prefix, currentVersion)
             }
         }.getOrNull()
 
@@ -179,6 +185,36 @@ object AppUpdateChecker {
     }
 
     /**
+     * Highest phone version among recent releases. Drafts are ignored.
+     * GitHub prereleases are offered only when this install is itself a
+     * pre-release, so a stable user is not prompted onto a beta; a tester
+     * already on `-beta2` still sees `-beta3`. Fork hotfixes published as
+     * ordinary releases (`1.11.1.12`, `1.11.1-local.2`) are always eligible.
+     */
+    internal fun findPhoneUpdate(
+        releases: JsonArray,
+        supportedAbis: List<String>,
+        prefix: String,
+        currentVersion: String,
+    ): Candidate? {
+        val considerPrerelease = parseVersion(currentVersion).preRelease.isNotEmpty()
+        var best: Candidate? = null
+        for (release in releases.filterIsInstance<JsonObject>()) {
+            if (flagged(release, "draft")) continue
+            if (flagged(release, "prerelease") && !considerPrerelease) continue
+            val tag = release["tag_name"]?.jsonPrimitive?.contentOrNull ?: continue
+            val version = tag.removePrefix("v").removePrefix("V")
+            if (version.firstOrNull()?.isDigit() != true) continue
+            val candidate = Candidate(release, version, selectUpdateApk(release, supportedAbis, prefix))
+            if (best == null || isNewer(candidate.version, best.version)) best = candidate
+        }
+        return best
+    }
+
+    private fun flagged(release: JsonObject, key: String): Boolean =
+        release[key]?.jsonPrimitive?.contentOrNull == "true"
+
+    /**
      * A release only carries the TV app when the TV app changed, so the latest
      * release says nothing about it. This takes the highest-versioned TV APK
      * among the recent releases instead, reading the version off the file's
@@ -194,8 +230,8 @@ object AppUpdateChecker {
         var best: Candidate? = null
         for (release in releases.filterIsInstance<JsonObject>()) {
             // What `releases/latest` leaves out on its own.
-            if (release["draft"]?.jsonPrimitive?.contentOrNull == "true") continue
-            if (release["prerelease"]?.jsonPrimitive?.contentOrNull == "true") continue
+            if (flagged(release, "draft")) continue
+            if (flagged(release, "prerelease")) continue
             val asset = selectUpdateApk(release, supportedAbis, prefix) ?: continue
             val version = asset.name.substring(prefix.length)
                 .dropLast(".apk".length)
@@ -538,19 +574,48 @@ object AppUpdateChecker {
     internal fun isExpectedPackage(archivePackage: String?, ownPackage: String): Boolean =
         archivePackage != null && archivePackage == ownPackage
 
-    /** A version split into its numeric dotted parts and whether it is a pre-release. */
-    private data class ParsedVersion(val parts: List<Int>, val isPreRelease: Boolean)
+    /**
+     * A version split into numeric dotted parts and optional pre-release
+     * identifiers after `-`. `1.11.1-local.2` keeps `local` and `2`; a plain
+     * `1.11.1` has an empty suffix and outranks every suffix of the same core.
+     */
+    private data class ParsedVersion(val parts: List<Int>, val preRelease: List<PreId>)
 
-    private fun parseVersion(raw: String): ParsedVersion {
-        val dash = raw.indexOf('-')
-        val base = if (dash >= 0) raw.substring(0, dash) else raw
-        return ParsedVersion(base.split(".").map { it.toIntOrNull() ?: 0 }, dash >= 0)
+    private sealed class PreId {
+        data class Number(val value: Long) : PreId()
+        data class Text(val prefix: String, val number: Long?) : PreId()
     }
 
+    private fun parseVersion(raw: String): ParsedVersion {
+        val cleaned = raw.trim().removePrefix("v").removePrefix("V")
+        val dash = cleaned.indexOf('-')
+        val base = if (dash >= 0) cleaned.substring(0, dash) else cleaned
+        val suffix = if (dash >= 0) cleaned.substring(dash + 1) else ""
+        val parts = base.split(".").map { it.toIntOrNull() ?: 0 }
+        val pre = if (suffix.isBlank()) {
+            emptyList()
+        } else {
+            suffix.split(".").filter { it.isNotEmpty() }.map(::parsePreId)
+        }
+        return ParsedVersion(parts, pre)
+    }
+
+    private fun parsePreId(token: String): PreId {
+        token.toLongOrNull()?.let { return PreId.Number(it) }
+        val match = PRE_ID_WITH_NUMBER.matchEntire(token)
+        return if (match != null) {
+            PreId.Text(match.groupValues[1].lowercase(), match.groupValues[2].toLong())
+        } else {
+            PreId.Text(token.lowercase(), null)
+        }
+    }
+
+    private val PRE_ID_WITH_NUMBER = Regex("^([^0-9]*)([0-9]+)$")
+
     /**
-     * Numeric, dot-separated comparison — "1.10" outranks "1.9" — with one
-     * extra rule: a pre-release suffix is older than a plain release of the
-     * same number.
+     * Numeric, dot-separated comparison — "1.10" outranks "1.9" — then the
+     * suffix after `-`. A plain release beats any suffix of the same core;
+     * `local.2` beats `local.1`, and `beta3` beats `beta2`.
      */
     internal fun isNewer(latest: String, current: String): Boolean {
         val l = parseVersion(latest)
@@ -560,6 +625,33 @@ object AppUpdateChecker {
             val b = c.parts.getOrElse(i) { 0 }
             if (a != b) return a > b
         }
-        return c.isPreRelease && !l.isPreRelease
+        return comparePreRelease(l.preRelease, c.preRelease) > 0
+    }
+
+    /** Positive when [latest] outranks [current]. Empty (a release) beats any suffix. */
+    private fun comparePreRelease(latest: List<PreId>, current: List<PreId>): Int {
+        if (latest.isEmpty() && current.isEmpty()) return 0
+        if (latest.isEmpty()) return 1
+        if (current.isEmpty()) return -1
+        val n = maxOf(latest.size, current.size)
+        for (i in 0 until n) {
+            if (i >= latest.size) return -1
+            if (i >= current.size) return 1
+            val cmp = comparePreId(latest[i], current[i])
+            if (cmp != 0) return cmp
+        }
+        return 0
+    }
+
+    private fun comparePreId(a: PreId, b: PreId): Int = when {
+        a is PreId.Number && b is PreId.Number -> a.value.compareTo(b.value)
+        a is PreId.Number -> -1
+        b is PreId.Number -> 1
+        a is PreId.Text && b is PreId.Text -> {
+            val prefix = a.prefix.compareTo(b.prefix)
+            if (prefix != 0) prefix
+            else (a.number ?: -1L).compareTo(b.number ?: -1L)
+        }
+        else -> 0
     }
 }
