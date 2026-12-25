@@ -163,7 +163,11 @@ android {
         }
         create("prod") {
             dimension = "env"
-            resValue("string", "app_name", "BitChord TV")
+            // Same side-by-side rule as the phone and Wear prod flavors: the
+            // fork installs next to official BitChord TV instead of replacing it.
+            applicationId = "com.music.bitchord.local.tv"
+            resValue("string", "app_name", "BitChord Local TV")
+            buildConfigField("String", "UPDATE_APK_PREFIX", "\"BitChordTV-Local-\"")
         }
     }
 
