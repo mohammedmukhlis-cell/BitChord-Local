@@ -121,7 +121,7 @@ object AppUpdateChecker {
         runCatching {
             val prefix = BuildConfig.UPDATE_APK_PREFIX
             val abis = Build.SUPPORTED_ABIS.toList()
-            val isTv = prefix == TV_APK_PREFIX
+            val isTv = prefix.startsWith(TV_APK_PREFIX)
             val candidate = newest(RELEASE_REPOS.map { repo -> candidateFrom(repo, isTv, abis, prefix, BuildConfig.VERSION_NAME) })
                 ?: return@runCatching
             val release = candidate.release
