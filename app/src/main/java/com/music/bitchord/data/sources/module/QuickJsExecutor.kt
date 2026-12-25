@@ -15,6 +15,7 @@ import kotlinx.coroutines.sync.withLock
 import com.music.bitchord.data.Http
 import com.music.bitchord.data.proxy.ProxyRouter
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -633,7 +634,18 @@ internal object QuickJsExecutor {
             clientFor(fetchBase).newCall(builder.build()).execute().use { response ->
                 if (response.code in 300..399) {
                     val next = response.header("Location")
-                        ?.let { response.request.url.resolve(it)?.toString() }
+                        ?.let { location ->
+                            // Resolve against the URL the module asked for, not
+                            // the loopback bridge URL OkHttp actually fetched.
+                            val resolved = currentUrl.toHttpUrlOrNull()?.resolve(location)?.toString()
+                                ?: response.request.url.resolve(location)?.toString()
+                            resolved?.let { url ->
+                                url.toHttpUrlOrNull()
+                                    ?.let { com.music.bitchord.data.sources.LanCleartextBridge.unwrap(it) }
+                                    ?.toString()
+                                    ?: url
+                            }
+                        }
                         ?: throw IllegalStateException("Module redirect without a usable Location")
                     currentHeaders = ModuleSandboxPolicy.headersForRedirect(currentUrl, next, currentHeaders)
                     currentUrl = next

@@ -9,9 +9,10 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
  * Whether BitChord will send plain HTTP to [url]'s host, for the addresses a
  * person types in themselves: addons, WebDAV, a Resonance server.
  *
- * The manifest allows cleartext, because Android's network-security config
- * can name hosts but not address ranges, and an addon on a home server at
- * 192.168.x.x is the case that matters. So the line is drawn here instead:
+ * Prod builds refuse public cleartext in the manifest. Android's
+ * network-security config can name hosts but not address ranges, so LAN
+ * addresses such as 192.168.x.x are carried by [LanCleartextBridge] over
+ * loopback. The line drawn here is:
  *
  *  - dev builds: any host, as before;
  *  - prod builds: only this phone (localhost, 127.0.0.1) and private-network
@@ -19,16 +20,17 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
  *    unique-local), and `.local` names. Never link-local, and never a public
  *    host, where plain HTTP would put the traffic, and any addon token with
  *    it, on the open internet.
- *
- * The platform's own answer is still asked too, so a stricter policy set later
- * in the manifest is honoured.
  */
 internal fun cleartextPermitted(url: String): Boolean {
     val host = url.trim().toHttpUrlOrNull()?.host ?: return true
+    val local = isLocalNetworkHost(host)
+    if (BuildConfig.FLAVOR != "dev" && !local) return false
     val platform = runCatching { NetworkSecurityPolicy.getInstance().isCleartextTrafficPermitted(host) }
         .getOrDefault(true)
-    if (!platform) return false
-    return BuildConfig.FLAVOR == "dev" || isLocalNetworkHost(host)
+    if (platform) return true
+    // Platform blocks this host. Local-network HTTP is still allowed when the
+    // loopback bridge can carry it; public HTTP stays blocked.
+    return local && LanCleartextBridge.isRunning
 }
 
 /**
