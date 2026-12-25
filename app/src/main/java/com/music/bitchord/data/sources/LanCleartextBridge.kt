@@ -15,21 +15,21 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.security.SecureRandom
 import java.util.Locale
-import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Loopback HTTP forwarder for LAN cleartext.
  *
- * Prod network policy refuses plain HTTP to every host except loopback and
- * `.local`. Android cannot whitelist `192.168.0.0/16` in a network-security
- * config, so a request to a private address is rewritten to this bridge.
- * The bridge itself talks to the LAN with a raw socket, which is not subject
- * to the cleartext check.
+ * Prod network policy refuses plain HTTP except to loopback. Android cannot
+ * whitelist `192.168.0.0/16` or `.local` safely in a network-security config,
+ * so those requests are rewritten to this bridge. The bridge talks to the LAN
+ * with a raw socket, which is not subject to the cleartext check.
  *
  * Bound to 127.0.0.1 only, and every path carries a process-local token so
- * another app on the device cannot use it as an open proxy. Destinations
- * that are not this device or the local network are refused.
+ * another app on the device cannot use it as an open proxy.
  */
 object LanCleartextBridge {
 
@@ -37,17 +37,27 @@ object LanCleartextBridge {
     private const val MAX_HEADER_BYTES = 64 * 1024
     private const val CONNECT_TIMEOUT_MS = 15_000
     private const val IO_TIMEOUT_MS = 30_000
+    private const val MAX_WORKERS = 32
 
     private val started = AtomicBoolean(false)
-    private val executor = Executors.newCachedThreadPool { task ->
-        Thread(task, "BitChord-lan-cleartext").apply { isDaemon = true }
-    }
+    private val executor = ThreadPoolExecutor(
+        2,
+        MAX_WORKERS,
+        60L,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue(64),
+        { task -> Thread(task, "BitChord-lan-cleartext").apply { isDaemon = true } },
+        ThreadPoolExecutor.CallerRunsPolicy(),
+    )
 
     @Volatile private var server: ServerSocket? = null
     @Volatile private var token: String = ""
     @Volatile private var port: Int = -1
 
-    val isRunning: Boolean get() = started.get() && port > 0
+    /** Unit tests talk to a ServerSocket on loopback; production never does. */
+    @Volatile internal var allowLoopbackTargets: Boolean = false
+
+    val isRunning: Boolean get() = started.get() && port > 0 && token.isNotEmpty()
 
     fun start() {
         if (!started.compareAndSet(false, true)) return
@@ -56,21 +66,18 @@ object LanCleartextBridge {
             socket.reuseAddress = true
             socket.bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0))
             server = socket
-            port = socket.localPort
             token = ByteArray(16).also { SecureRandom().nextBytes(it) }
                 .joinToString("") { "%02x".format(Locale.ROOT, it) }
+            port = socket.localPort
             executor.execute { acceptLoop(socket) }
         } catch (error: Exception) {
             started.set(false)
+            port = -1
+            token = ""
             DebugLog.w(TAG, "LAN cleartext bridge failed to start: ${error.message}")
         }
     }
 
-    /**
-     * Rewrites a local-network HTTP request onto loopback when the platform
-     * would otherwise refuse it. HTTPS, public HTTP, and hosts the platform
-     * already allows are left alone.
-     */
     fun rewrite(request: Request): Request {
         val url = request.url
         if (url.scheme != "http") return request
@@ -81,7 +88,7 @@ object LanCleartextBridge {
 
     internal fun needsBridge(host: String): Boolean {
         if (!isRunning) return false
-        if (!isLocalNetworkHost(host)) return false
+        if (!isBridgeableHost(host)) return false
         val platformAllows = runCatching {
             android.security.NetworkSecurityPolicy.getInstance().isCleartextTrafficPermitted(host)
         }.getOrDefault(true)
@@ -90,7 +97,8 @@ object LanCleartextBridge {
 
     internal fun wrap(url: HttpUrl): HttpUrl? {
         if (!isRunning) return null
-        if (url.scheme != "http" || !isLocalNetworkHost(url.host)) return null
+        if (url.scheme != "http" || !isBridgeableHost(url.host)) return null
+        if (!allowLoopbackTargets && isForbiddenTarget(url.host, url.port)) return null
         return "http://127.0.0.1:$port/$token".toHttpUrlOrNull()
             ?.newBuilder()
             ?.addQueryParameter("u", url.toString())
@@ -101,14 +109,70 @@ object LanCleartextBridge {
         if (url.host != "127.0.0.1" || url.port != port) return null
         if (url.pathSegments.firstOrNull() != token) return null
         val target = url.queryParameter("u")?.toHttpUrlOrNull() ?: return null
-        if (target.scheme != "http" || !isLocalNetworkHost(target.host)) return null
+        if (target.scheme != "http" || !isBridgeableHost(target.host)) return null
+        if (!allowLoopbackTargets && isForbiddenTarget(target.host, target.port)) return null
+        if (!resolvesToLocalNetwork(target.host)) return null
         return target
+    }
+
+    internal fun hostHeader(target: HttpUrl): String {
+        val host = if (':' in target.host) "[${target.host}]" else target.host
+        return if (target.port == 80) host else "$host:${target.port}"
+    }
+
+    private fun isBridgeableHost(host: String): Boolean =
+        isLocalNetworkHost(host) || allowLoopbackTargets && isLoopbackName(host)
+
+    private fun isLoopbackName(host: String): Boolean {
+        val h = host.lowercase().removePrefix("[").removeSuffix("]")
+        return h == "localhost" || h == "127.0.0.1" || h == "::1"
+    }
+
+    private fun isForbiddenTarget(host: String, targetPort: Int): Boolean {
+        if (targetPort == port) return true
+        if (isLoopbackName(host)) return true
+        val literal = runCatching { InetAddress.getByName(host) }.getOrNull() ?: return false
+        return literal.isLoopbackAddress || literal.isAnyLocalAddress
+    }
+
+    private fun resolvesToLocalNetwork(host: String): Boolean {
+        if (allowLoopbackTargets && isLoopbackName(host)) return true
+        val addresses = runCatching { InetAddress.getAllByName(host).toList() }.getOrNull()
+            ?: return false
+        if (addresses.isEmpty()) return false
+        return addresses.all { address ->
+            !address.isLoopbackAddress &&
+                !address.isAnyLocalAddress &&
+                !address.isLinkLocalAddress &&
+                (address.isSiteLocalAddress || isUniqueLocal(address) || isCgnat(address))
+        }
+    }
+
+    private fun isUniqueLocal(address: InetAddress): Boolean {
+        val bytes = address.address
+        return bytes.size == 16 && (bytes[0].toInt() and 0xfe) == 0xfc
+    }
+
+    private fun isCgnat(address: InetAddress): Boolean {
+        val bytes = address.address
+        return bytes.size == 4 && bytes[0] == 100.toByte() && (bytes[1].toInt() and 0xc0) == 64
     }
 
     private fun acceptLoop(socket: ServerSocket) {
         while (!socket.isClosed) {
-            val client = runCatching { socket.accept() }.getOrNull() ?: break
+            val client = try {
+                socket.accept()
+            } catch (error: Exception) {
+                if (socket.isClosed) break
+                DebugLog.w(TAG, "LAN cleartext bridge accept failed: ${error.message}")
+                continue
+            }
             executor.execute { handle(client) }
+        }
+        if (server === socket) {
+            started.set(false)
+            port = -1
+            token = ""
         }
     }
 
@@ -130,23 +194,38 @@ object LanCleartextBridge {
                     remote.connect(InetSocketAddress(target.host, target.port), CONNECT_TIMEOUT_MS)
                     val remoteOut = BufferedOutputStream(remote.getOutputStream())
                     val remoteIn = BufferedInputStream(remote.getInputStream())
-                    writeForwardedRequest(remoteOut, request, target)
+                    val upgrade = isUpgrade(request.headers)
+                    writeForwardedRequest(remoteOut, request, target, upgrade)
+                    remoteOut.flush()
+                    if (!upgrade && hasExpectContinue(request.headers)) {
+                        // Body follows immediately; do not wait for 100.
+                    }
                     copyBody(input, remoteOut, request.headers, readUntilClose = false)
                     remoteOut.flush()
 
-                    val response = readHead(remoteIn)
-                    if (response == null) return
-                    writeHead(output, response)
+                    var response = readHead(remoteIn) ?: return
+                    var code = statusCode(response.startLine)
+                    while (code in 100..199 && code != 101) {
+                        writeHead(output, response, close = false)
+                        output.flush()
+                        response = readHead(remoteIn) ?: return
+                        code = statusCode(response.startLine)
+                    }
+                    val rewritten = rewriteRedirect(response, target)
+                    writeHead(output, rewritten, close = code != 101)
                     output.flush()
                     val method = request.startLine.substringBefore(' ')
-                    if (isUpgrade(request.headers) && response.startLine.contains(" 101 ")) {
-                        tunnel(input, output, remoteIn, remoteOut)
-                    } else if (!method.equals("HEAD", ignoreCase = true) &&
-                        !response.startLine.contains(" 204 ") &&
-                        !response.startLine.contains(" 304 ")
-                    ) {
-                        copyBody(remoteIn, output, response.headers, readUntilClose = true)
-                        output.flush()
+                    when {
+                        upgrade && code == 101 -> {
+                            inbound.soTimeout = 0
+                            remote.soTimeout = 0
+                            tunnel(inbound, remote, input, output, remoteIn, remoteOut)
+                        }
+                        method.equals("HEAD", ignoreCase = true) || code == 204 || code == 304 -> Unit
+                        else -> {
+                            copyBody(remoteIn, output, rewritten.headers, readUntilClose = true)
+                            output.flush()
+                        }
                     }
                 }
             }
@@ -163,6 +242,9 @@ object LanCleartextBridge {
 
     private fun absoluteOrRelative(target: String): HttpUrl? =
         target.toHttpUrlOrNull() ?: "http://127.0.0.1:$port$target".toHttpUrlOrNull()
+
+    private fun statusCode(startLine: String): Int =
+        startLine.split(' ').getOrNull(1)?.toIntOrNull() ?: -1
 
     private fun readHead(input: InputStream): HttpHead? {
         val headerBytes = ByteArrayOutputStream()
@@ -188,7 +270,12 @@ object LanCleartextBridge {
         return HttpHead(start, headers, target)
     }
 
-    private fun writeForwardedRequest(out: OutputStream, request: HttpHead, target: HttpUrl) {
+    private fun writeForwardedRequest(
+        out: OutputStream,
+        request: HttpHead,
+        target: HttpUrl,
+        upgrade: Boolean,
+    ) {
         val method = request.startLine.substringBefore(' ')
         val path = buildString {
             append(target.encodedPath.ifBlank { "/" })
@@ -196,30 +283,47 @@ object LanCleartextBridge {
         }
         val version = request.startLine.substringAfterLast(' ', "HTTP/1.1")
         out.write("$method $path $version\r\n".toByteArray(Charsets.ISO_8859_1))
-        val hostHeader = if (target.port == 80) target.host else "${target.host}:${target.port}"
-        out.write("Host: $hostHeader\r\n".toByteArray(Charsets.ISO_8859_1))
-        var hasConnection = false
+        out.write("Host: ${hostHeader(target)}\r\n".toByteArray(Charsets.ISO_8859_1))
         for ((name, value) in request.headers) {
             when (name.lowercase(Locale.ROOT)) {
-                "host", "proxy-connection" -> continue
-                "connection" -> {
-                    hasConnection = true
-                    out.write("Connection: $value\r\n".toByteArray(Charsets.ISO_8859_1))
-                }
+                "host", "proxy-connection", "connection", "keep-alive", "expect" -> continue
                 else -> out.write("$name: $value\r\n".toByteArray(Charsets.ISO_8859_1))
             }
         }
-        if (!hasConnection) {
+        if (upgrade) {
+            header(request.headers, "Connection")?.let {
+                out.write("Connection: $it\r\n".toByteArray(Charsets.ISO_8859_1))
+            }
+            header(request.headers, "Upgrade")?.let {
+                out.write("Upgrade: $it\r\n".toByteArray(Charsets.ISO_8859_1))
+            }
+        } else {
             out.write("Connection: close\r\n".toByteArray(Charsets.ISO_8859_1))
         }
         out.write("\r\n".toByteArray(Charsets.ISO_8859_1))
     }
 
-    private fun writeHead(out: OutputStream, head: HttpHead) {
+    private fun rewriteRedirect(response: HttpHead, target: HttpUrl): HttpHead {
+        val code = statusCode(response.startLine)
+        if (code !in 300..399) return response
+        val location = header(response.headers, "Location") ?: return response
+        val resolved = target.resolve(location) ?: return response
+        val bridged = wrap(resolved) ?: return response
+        val headers = response.headers.map { (name, value) ->
+            if (name.equals("Location", ignoreCase = true)) name to bridged.toString() else name to value
+        }
+        return response.copy(headers = headers)
+    }
+
+    private fun writeHead(out: OutputStream, head: HttpHead, close: Boolean) {
         out.write("${head.startLine}\r\n".toByteArray(Charsets.ISO_8859_1))
         for ((name, value) in head.headers) {
-            out.write("$name: $value\r\n".toByteArray(Charsets.ISO_8859_1))
+            when (name.lowercase(Locale.ROOT)) {
+                "connection", "keep-alive", "proxy-connection" -> continue
+                else -> out.write("$name: $value\r\n".toByteArray(Charsets.ISO_8859_1))
+            }
         }
+        if (close) out.write("Connection: close\r\n".toByteArray(Charsets.ISO_8859_1))
         out.write("\r\n".toByteArray(Charsets.ISO_8859_1))
     }
 
@@ -257,31 +361,44 @@ object LanCleartextBridge {
             output.write("$line\r\n".toByteArray(Charsets.ISO_8859_1))
             val size = line.substringBefore(';').trim().toIntOrNull(16) ?: break
             if (size == 0) {
-                // Trailer headers, then the terminating blank line.
                 while (true) {
                     val trailer = readLine(input) ?: break
                     output.write("$trailer\r\n".toByteArray(Charsets.ISO_8859_1))
                     if (trailer.isEmpty()) break
                 }
+                output.flush()
                 break
             }
             copyExact(input, output, size.toLong())
-            readLine(input) // chunk's trailing CRLF
+            readLine(input)
             output.write("\r\n".toByteArray(Charsets.ISO_8859_1))
+            output.flush()
         }
     }
 
     private fun tunnel(
+        client: Socket,
+        remote: Socket,
         clientIn: InputStream,
         clientOut: OutputStream,
         remoteIn: InputStream,
         remoteOut: OutputStream,
     ) {
         val up = executor.submit {
-            runCatching { pump(clientIn, remoteOut) }
+            try {
+                pump(clientIn, remoteOut)
+            } finally {
+                runCatching { remote.shutdownOutput() }
+                runCatching { client.shutdownInput() }
+            }
         }
-        runCatching { pump(remoteIn, clientOut) }
-        up.cancel(true)
+        try {
+            pump(remoteIn, clientOut)
+        } finally {
+            runCatching { client.shutdownOutput() }
+            runCatching { remote.shutdownInput() }
+            runCatching { up.get(1, TimeUnit.SECONDS) }
+        }
     }
 
     private fun pump(input: InputStream, output: OutputStream) {
@@ -310,6 +427,9 @@ object LanCleartextBridge {
 
     private fun isUpgrade(headers: List<Pair<String, String>>): Boolean =
         header(headers, "Upgrade") != null
+
+    private fun hasExpectContinue(headers: List<Pair<String, String>>): Boolean =
+        header(headers, "Expect")?.contains("100-continue", ignoreCase = true) == true
 
     private fun writeSimple(out: OutputStream, code: Int, reason: String) {
         val body = reason.toByteArray()

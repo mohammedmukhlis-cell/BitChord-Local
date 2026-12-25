@@ -208,6 +208,11 @@ object ProxyRouter {
         }
     }
 
+    internal fun isLoopbackHost(host: String): Boolean {
+        val h = host.lowercase().removePrefix("[").removeSuffix("]")
+        return h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "0:0:0:0:0:0:0:1"
+    }
+
     /** The host part of [url], lowercased, or null when it has none. */
     fun hostOf(url: String): String? {
         val parsed = runCatching { URI(url.trim()) }.getOrNull() ?: return null
@@ -220,6 +225,10 @@ object ProxyRouter {
     fun proxyFor(uri: URI): Proxy {
         if (uri.scheme != "http" && uri.scheme != "https") return Proxy.NO_PROXY
         val host = uri.host?.let { normalizeProxyHost(it).lowercase() } ?: return Proxy.NO_PROXY
+        // Loopback is this process: the LAN cleartext bridge listens here, and
+        // sending that hop through a remote proxy would leak the bridge token
+        // and any Authorization header attached before the rewrite.
+        if (isLoopbackHost(host)) return Proxy.NO_PROXY
         val route = synchronized(lock) { byHost[host] }
             ?: scopedSource.get()?.let { sourceId -> synchronized(lock) { bySource[sourceId] } }
             ?: return global.proxyOrThrow()
