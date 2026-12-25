@@ -323,10 +323,10 @@ jobs:
           TV_ARM64_APK=$(find tv/build/outputs/apk/prod/release/ -name "*arm64-v8a*.apk" | head -n 1 || true)
           TV_ARMV7_APK=$(find tv/build/outputs/apk/prod/release/ -name "*armeabi-v7a*.apk" | head -n 1 || true)
           TV_X86_64_APK=$(find tv/build/outputs/apk/prod/release/ -name "*x86_64*.apk" | head -n 1 || true)
-          [ -n "$TV_UNIVERSAL_APK" ] && [ -f "$TV_UNIVERSAL_APK" ] && cp "$TV_UNIVERSAL_APK" "dist/BitChordTV-${RELEASE_TAG}.apk"
-          [ -n "$TV_ARM64_APK" ] && [ -f "$TV_ARM64_APK" ] && cp "$TV_ARM64_APK" "dist/BitChordTV-${RELEASE_TAG}_arm64-v8a.apk"
-          [ -n "$TV_ARMV7_APK" ] && [ -f "$TV_ARMV7_APK" ] && cp "$TV_ARMV7_APK" "dist/BitChordTV-${RELEASE_TAG}_armeabi-v7a.apk"
-          [ -n "$TV_X86_64_APK" ] && [ -f "$TV_X86_64_APK" ] && cp "$TV_X86_64_APK" "dist/BitChordTV-${RELEASE_TAG}_x86_64.apk"
+          [ -n "$TV_UNIVERSAL_APK" ] && [ -f "$TV_UNIVERSAL_APK" ] && cp "$TV_UNIVERSAL_APK" "dist/BitChordTV-Local-${RELEASE_TAG}.apk"
+          [ -n "$TV_ARM64_APK" ] && [ -f "$TV_ARM64_APK" ] && cp "$TV_ARM64_APK" "dist/BitChordTV-Local-${RELEASE_TAG}_arm64-v8a.apk"
+          [ -n "$TV_ARMV7_APK" ] && [ -f "$TV_ARMV7_APK" ] && cp "$TV_ARMV7_APK" "dist/BitChordTV-Local-${RELEASE_TAG}_armeabi-v7a.apk"
+          [ -n "$TV_X86_64_APK" ] && [ -f "$TV_X86_64_APK" ] && cp "$TV_X86_64_APK" "dist/BitChordTV-Local-${RELEASE_TAG}_x86_64.apk"
 
           ls -lh dist/
 

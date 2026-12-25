@@ -93,4 +93,18 @@ class UpdateAssetSelectionTest {
     fun `TV has nothing to offer when no release has a TV APK`() {
         assertNull(AppUpdateChecker.findTvUpdate(releases(listOf("BitChord-v1.12.apk")), emptyList(), "BitChordTV-"))
     }
+
+    @Test
+    fun `fork TV prefix ignores official BitChord TV artifacts`() {
+        val update = AppUpdateChecker.findTvUpdate(
+            releases(
+                listOf("BitChordTV-v1.12.apk"),
+                listOf("BitChordTV-Local-v1.11.1.4.apk"),
+            ),
+            emptyList(),
+            "BitChordTV-Local-",
+        )
+        assertEquals("1.11.1.4", update?.version)
+        assertEquals("BitChordTV-Local-v1.11.1.4.apk", update?.asset?.name)
+    }
 }

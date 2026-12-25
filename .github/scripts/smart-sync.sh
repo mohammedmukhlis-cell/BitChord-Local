@@ -34,6 +34,8 @@ verify_invariants() {
   check_contains "build.gradle.kts" 'findProperty("bitchordVersionCode")' "configurable versionCode default" || failed=1
   check_contains "wearos/build.gradle.kts" 'applicationId = "com.music.bitchord.local"' "Wear OS prod applicationId" || failed=1
   check_contains "wearos/build.gradle.kts" 'resValue("string", "app_name", "BitChord Local")' "Wear OS prod app_name" || failed=1
+  check_contains "tv/build.gradle.kts" 'applicationId = "com.music.bitchord.local.tv"' "TV prod applicationId" || failed=1
+  check_contains "tv/build.gradle.kts" 'BitChordTV-Local-' "TV prod UPDATE_APK_PREFIX" || failed=1
 
   # 2. Fork-owned offline/local engines
   local owned_files=(

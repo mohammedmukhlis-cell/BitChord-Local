@@ -24,6 +24,9 @@ jobs:
 
   deploy:
     needs: test
+    # This fork does not own the upstream Oracle VM or api.bitchord.kushagrasingh.in.
+    # Keep the job in tree for upstream merges, but never run it here.
+    if: github.repository == 'kushagrasinghx/BitChord' || github.repository == 'TeamBitChord/BitChord'
     runs-on: ubuntu-latest
     steps:
       - name: Deploy to the Oracle VM
